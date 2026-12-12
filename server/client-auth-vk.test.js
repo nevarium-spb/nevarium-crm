@@ -10,6 +10,8 @@ import { now } from './db.js'
 
 const TOKEN = 'test-nvizor-token-0123456789abcdef0123456789'
 const SITE = 'https://nevarium-vizor.ru'
+// Слепок согласия на привязку (задание сайта 2026-12-11) — без него start с intent: 'link' отвечает 400.
+const CONSENT = { version: '1 ноября 2026 года', text: 'ТЕСТ: я даю согласие на обработку номера аккаунта для входа в кабинет', accepted_at: '2026-12-11T10:00:00.000Z' }
 const PHONE = '+79215551488'
 const VK_USER = 123456789
 
@@ -105,7 +107,7 @@ describe('настройка', () => {
     await makeApp({ vkOn: false })
     await vizorClient()
     const token = await linkKey()
-    expect((await post('/api/client/auth/vk/start', { intent: 'link', token })).statusCode).toBe(503)
+    expect((await post('/api/client/auth/vk/start', { intent: 'link', consent: CONSENT, token })).statusCode).toBe(503)
     expect((await post('/api/client/auth/vk/start', { intent: 'login' })).statusCode).toBe(503)
     expect((await post('/api/client/auth/vk/start', { intent: 'login' })).json()).toEqual({ error: 'vk_unavailable' })
     expect((await summary(token)).json()).not.toHaveProperty('auth')
@@ -125,7 +127,7 @@ describe('настройка', () => {
 describe('start', () => {
   it('отдаёт адрес id.vk.ru: PKCE S256, точный redirect_uri, без scope и без секрета; в базе только хеш state', async () => {
     await vizorClient()
-    const res = await post('/api/client/auth/vk/start', { intent: 'link', token: await linkKey() })
+    const res = await post('/api/client/auth/vk/start', { intent: 'link', consent: CONSENT, token: await linkKey() })
     expect(res.statusCode).toBe(200)
     const url = new URL(res.json().url)
     expect(url.origin + url.pathname).toBe('https://id.vk.ru/authorize')
@@ -153,11 +155,14 @@ describe('привязка и вход', () => {
   it('linked: user_id (число в ответе VK) сохранён строкой; в обмен ушли code_verifier, device_id и state, секрета нет', async () => {
     const id = await vizorClient()
     const token = await linkKey()
-    const r = await viaVk({ intent: 'link', token })
+    const r = await viaVk({ intent: 'link', consent: CONSENT, token })
     expect(r.status).toBe('linked')
     expect(r.location).toBe(`${SITE}/#/vk?status=linked`)
     expect(await app.db.prepare('SELECT contact_id, provider, subject FROM client_identities').get()).toEqual({ contact_id: id, provider: 'vk', subject: String(VK_USER) })
     expect((await summary(token)).json().auth).toEqual({ vk: { linked: true } })
+    // Слепок согласия на привязку — с пометкой сервиса (задание сайта 2026-12-11).
+    expect(await app.db.prepare("SELECT contact_id, provider, version, text FROM consents WHERE provider <> ''").all())
+      .toEqual([{ contact_id: id, provider: 'vk', version: CONSENT.version, text: CONSENT.text }])
     const form = new URLSearchParams(String(fetched.find((f) => f.url === 'https://id.vk.ru/oauth2/auth').init.body))
     expect(Object.fromEntries(form)).toMatchObject({
       grant_type: 'authorization_code', code: 'the-code', client_id: '54000001', device_id: 'dev-123', state: r.state,
@@ -170,7 +175,7 @@ describe('привязка и вход', () => {
   it('вход: привязанный аккаунт → logged_in + ticket → exchange → сессия открывает кабинет; повтор тикета — 404', async () => {
     await vizorClient()
     const token = await linkKey()
-    await viaVk({ intent: 'link', token })
+    await viaVk({ intent: 'link', consent: CONSENT, token })
     const r = await viaVk({ intent: 'login' })
     expect(r.status).toBe('logged_in')
     expect(r.ticket).toBeTruthy()
@@ -182,11 +187,11 @@ describe('привязка и вход', () => {
   it('не привязанный аккаунт при входе — not_linked; чужой аккаунт при привязке — already_linked', async () => {
     const idA = await vizorClient()
     const tokenA = await linkKey()
-    await viaVk({ intent: 'link', token: tokenA })
+    await viaVk({ intent: 'link', consent: CONSENT, token: tokenA })
     expect((await viaVk({ intent: 'login' }, { userId: 999 })).status).toBe('not_linked')
     await vizorClient('Пётр', '+79215552299')
     const tokenB = await linkKey('+79215552299')
-    expect((await viaVk({ intent: 'link', token: tokenB }, { userId: VK_USER })).status).toBe('already_linked')
+    expect((await viaVk({ intent: 'link', consent: CONSENT, token: tokenB }, { userId: VK_USER })).status).toBe('already_linked')
     expect((await app.db.prepare('SELECT COUNT(*) AS n FROM client_identities').get()).n).toBe(1)
     expect((await app.db.prepare('SELECT contact_id FROM client_identities').get()).contact_id).toBe(idA)
   })
@@ -194,7 +199,7 @@ describe('привязка и вход', () => {
   it('unlink снимает только VK: привязка Яндекса у того же клиента остаётся', async () => {
     const id = await vizorClient()
     const token = await linkKey()
-    await viaVk({ intent: 'link', token })
+    await viaVk({ intent: 'link', consent: CONSENT, token })
     await app.db.prepare("INSERT INTO client_identities (contact_id, provider, subject, created_at) VALUES (?, 'yandex', 'y-1', ?)").run(id, now())
     expect((await post('/api/client/auth/vk/unlink', { token })).statusCode).toBe(204)
     expect((await app.db.prepare('SELECT provider FROM client_identities').all()).map((r) => r.provider)).toEqual(['yandex'])
@@ -205,21 +210,21 @@ describe('сбои VK', () => {
   it('нет device_id, нет user_id, чужой state в ответе, HTTP-ошибка обмена — error, ничего не привязано', async () => {
     await vizorClient()
     const token = await linkKey()
-    expect((await viaVk({ intent: 'link', token }, { query: '' })).status).toBe('error') // без device_id
+    expect((await viaVk({ intent: 'link', consent: CONSENT, token }, { query: '' })).status).toBe('error') // без device_id
     vk.noUserId = true
-    expect((await viaVk({ intent: 'link', token })).status).toBe('error')
+    expect((await viaVk({ intent: 'link', consent: CONSENT, token })).status).toBe('error')
     vk.noUserId = false
     vk.echoState = 'someone-elses-state-0123456789abcdef'
-    expect((await viaVk({ intent: 'link', token })).status).toBe('error') // ответ подменён
+    expect((await viaVk({ intent: 'link', consent: CONSENT, token })).status).toBe('error') // ответ подменён
     vk.echoState = true
     vk.status = 400
-    expect((await viaVk({ intent: 'link', token })).status).toBe('error')
+    expect((await viaVk({ intent: 'link', consent: CONSENT, token })).status).toBe('error')
     expect((await app.db.prepare('SELECT COUNT(*) AS n FROM client_identities').get()).n).toBe(0)
   })
 
   it('отказ пользователя (error=access_denied в адресе возврата) — denied; повтор state — error', async () => {
     await vizorClient()
-    const started = await post('/api/client/auth/vk/start', { intent: 'link', token: await linkKey() })
+    const started = await post('/api/client/auth/vk/start', { intent: 'link', consent: CONSENT, token: await linkKey() })
     const state = new URL(started.json().url).searchParams.get('state')
     const url = `/api/client/auth/vk/callback?error=access_denied&state=${encodeURIComponent(state)}`
     expect((await app.inject({ method: 'GET', url })).headers.location).toBe(`${SITE}/#/vk?status=denied`)
@@ -228,7 +233,7 @@ describe('сбои VK', () => {
 
   it('ни code, ни state, ни device_id, ни токены VK не попадают в журнал действий', async () => {
     await vizorClient()
-    await viaVk({ intent: 'link', token: await linkKey() })
+    await viaVk({ intent: 'link', consent: CONSENT, token: await linkKey() })
     const text = JSON.stringify(await app.db.prepare('SELECT * FROM audit_log').all())
     for (const secret of ['the-code', 'dev-123', 'vk-access-token', 'vk-refresh-token', String(VK_USER)]) expect(text).not.toContain(secret)
   })
@@ -240,7 +245,7 @@ describe('изоляция провайдеров', () => {
     await makeApp({ yandexOn: true })
     await vizorClient()
     const token = await linkKey()
-    const started = await post('/api/client/auth/yandex/start', { intent: 'link', token })
+    const started = await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token })
     const state = new URL(started.json().url).searchParams.get('state')
     const wrong = await app.inject({ method: 'GET', url: `/api/client/auth/vk/callback?code=c&state=${encodeURIComponent(state)}&device_id=d` })
     expect(wrong.headers.location).toBe(`${SITE}/#/vk?status=error`) // у state чужой провайдер
@@ -252,7 +257,7 @@ describe('изоляция провайдеров', () => {
     await app.close()
     await makeApp({ yandexOn: true })
     await vizorClient()
-    await viaVk({ intent: 'link', token: await linkKey() })
+    await viaVk({ intent: 'link', consent: CONSENT, token: await linkKey() })
     const r = await viaVk({ intent: 'login' })
     expect(r.ticket).toBeTruthy()
     expect((await post('/api/client/auth/yandex/exchange', { ticket: r.ticket })).statusCode).toBe(404)

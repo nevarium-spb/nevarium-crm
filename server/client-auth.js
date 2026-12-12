@@ -7,7 +7,7 @@
 // клиент видит это на экране согласия, CRM читает из ответа обмена только `user_id`; уменьшить набор нельзя).
 //
 // Маршруты на провайдера (CORS — домены сайта, как у остальных `/api/client/*`), `<p>` — `yandex` или `vk`:
-//   POST /api/client/auth/<p>/start     {intent: 'link'|'login', token?} → {url} на страницу авторизации провайдера
+//   POST /api/client/auth/<p>/start     {intent: 'link'|'login', token?, consent?} → {url} на страницу авторизации провайдера
 //   GET  /api/client/auth/<p>/callback  возврат от провайдера → 302 на `<сайт>/#/<p>?status=…`
 //   POST /api/client/auth/<p>/exchange  {ticket} → {token, expiresAt} — сессия кабинета
 //   POST /api/client/auth/<p>/unlink    {token} → 204
@@ -16,9 +16,16 @@
 // с ключом ссылки, «Отозвать все ссылки» гасит и его. Сессия не живёт дольше доступа клиента (срок Free переносится в expires_on).
 // Адрес возврата — только Origin запроса `start`, проверенный по списку сайтов; из тела запроса его не берём никогда.
 // `state` и тикет помнят провайдера (`oauth_states.provider`): значение из потока одного провайдера у другого не принимается.
-// В журналы не пишем ни `code`, ни `state`, ни `ticket`, ни `device_id`, ни токены, ни идентификатор аккаунта.
+// В журналы не пишем ни `code`, ни `state`, ни `ticket`, ни `device_id`, ни токены, ни идентификатор аккаунта; сырые ответы провайдера нигде не
+// сохраняются (из них берётся только идентификатор). Журнал запросов Fastify — без параметров адреса и без IP (`safeLogger` в app.js).
+//
+// Согласие на привязку (задание сайта 2026-12-11; п. 1 ч. 1 ст. 6, ч. 1 и 3 ст. 9 152-ФЗ): `start` с `intent: 'link'` обязан нести слепок
+// `consent: {version, text, accepted_at}` (формат и потолок — как у заявки, `server/consent.js`), иначе 400 `consent_required`. Слепок ждёт вместе со
+// `state` и попадает в `consents` (provider = yandex | vk) только при `status=linked`; при denied/error/already_linked пропадает вместе со `state`.
+// Снятие привязки (отвязка, «Отозвать все ссылки», конец доступа, слияние) удаляет строку `client_identities` и ставит слепку `unlinked_at`.
 import crypto from 'node:crypto'
-import { clientAccessFor, hashToken, newToken, resolveClientKey } from './entitlements.js'
+import { normalizeConsent } from './consent.js'
+import { clientAccessFor, closeBindingConsents, hashToken, newToken, resolveClientKey } from './entitlements.js'
 
 export const STATE_TTL_MS = 10 * 60_000
 export const TICKET_TTL_MS = 60_000
@@ -102,7 +109,8 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
   app.options(`${base}/unlink`, corsPreflight)
 
   // ---- 1. начать вход или привязку ----
-  app.post(`${base}/start`, { bodyLimit: 4 * 1024 }, async (req, reply) => {
+  // Тело — до 64 КБ: слепок согласия до CONSENT_TEXT_MAX символов (кириллица — 2 байта на символ), как у заявки.
+  app.post(`${base}/start`, { bodyLimit: 64 * 1024 }, async (req, reply) => {
     await applyCors(req, reply)
     if (hardRateLimited(`${slug}_start`, req.ip)) return reply.code(429).send()
     const origin = asString(req.headers.origin, 200)
@@ -110,7 +118,9 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
     const intent = req.body?.intent
     if (intent !== 'link' && intent !== 'login') return reply.code(400).send({ error: 'bad_intent' })
     let contactId = null
+    const consent = intent === 'link' ? normalizeConsent(req.body?.consent) : null
     if (intent === 'link') {
+      if (!consent.text) return reply.code(400).send({ error: 'consent_required' })
       const key = await resolveClientKey(db, req.body?.token, mskToday(), now())
       if (!key) return reply.code(404).send({ error: 'not_found' })
       contactId = key.contact_id
@@ -121,8 +131,10 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
     const verifier = crypto.randomBytes(32).toString('base64url')
     await withMutation(async (tx) => {
       await tx.prepare('DELETE FROM oauth_states WHERE expires_at < ?').run(now())
-      await tx.prepare("INSERT INTO oauth_states (kind, provider, hash, intent, contact_id, return_origin, code_verifier, created_at, expires_at) VALUES ('state', ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(slug, hashToken(state), intent, contactId, origin, verifier, now(), plusMs(STATE_TTL_MS))
+      await tx.prepare(`INSERT INTO oauth_states (kind, provider, hash, intent, contact_id, return_origin, code_verifier, created_at, expires_at,
+        consent_version, consent_text, consent_text_truncated, consent_accepted_at) VALUES ('state', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(slug, hashToken(state), intent, contactId, origin, verifier, now(), plusMs(STATE_TTL_MS),
+          consent?.version ?? '', consent?.text ?? '', consent?.textTruncated ? 1 : 0, consent?.acceptedAt || null)
     })
     const params = new URLSearchParams({
       response_type: 'code',
@@ -175,20 +187,29 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
       outcome = await withMutation(async (tx) => {
         const ts = now()
         if (st.intent === 'link') {
-          const contact = await tx.prepare('SELECT id FROM contacts WHERE id = ? AND anonymized_at IS NULL FOR UPDATE').get(st.contact_id)
+          const contact = await tx.prepare('SELECT id, project_id FROM contacts WHERE id = ? AND anonymized_at IS NULL FOR UPDATE').get(st.contact_id)
           if (!contact) return { status: 'error' }
+          // Без слепка согласия привязку не создаём (start его требует; строки, начатые до этой версии, живут ≤ 10 минут).
+          if (!st.consent_text) return { status: 'error' }
           const owner = await tx.prepare('SELECT contact_id FROM client_identities WHERE provider = ? AND subject = ?').get(slug, subject)
-          if (owner) return { status: owner.contact_id === st.contact_id ? 'linked' : 'already_linked' }
-          const mine = await tx.prepare('SELECT id FROM client_identities WHERE provider = ? AND contact_id = ?').get(slug, st.contact_id)
-          if (mine) {
-            // У клиента уже был другой аккаунт этого провайдера: ключ ссылки у него действующий, так что перепривязка — его право (отвязать он вправе и так).
-            await tx.prepare('UPDATE client_identities SET subject = ?, created_at = ?, last_login_at = NULL WHERE id = ?').run(subject, ts, mine.id)
-            await audit(systemReq, 'update', 'client_identities', mine.id, `${P.name} перепривязан из кабинета: контакт #${st.contact_id}`, tx)
-          } else {
-            const info = await tx.prepare('INSERT INTO client_identities (contact_id, provider, subject, created_at) VALUES (?, ?, ?, ?) RETURNING id')
-              .run(st.contact_id, slug, subject, ts)
-            await audit(systemReq, 'create', 'client_identities', info.lastInsertRowid, `${P.name} привязан из кабинета: контакт #${st.contact_id}`, tx)
+          if (owner && owner.contact_id !== st.contact_id) return { status: 'already_linked' }
+          if (!owner) {
+            const mine = await tx.prepare('SELECT id FROM client_identities WHERE provider = ? AND contact_id = ?').get(slug, st.contact_id)
+            if (mine) {
+              // У клиента уже был другой аккаунт этого провайдера: ключ ссылки у него действующий, так что перепривязка — его право (отвязать он вправе и так).
+              await tx.prepare('UPDATE client_identities SET subject = ?, created_at = ?, last_login_at = NULL WHERE id = ?').run(subject, ts, mine.id)
+              // Прежняя привязка снята — её слепку согласия отметка конца.
+              await tx.prepare("UPDATE consents SET unlinked_at = ? WHERE contact_id = ? AND provider = ? AND unlinked_at IS NULL").run(ts, st.contact_id, slug)
+              await audit(systemReq, 'update', 'client_identities', mine.id, `${P.name} перепривязан из кабинета: контакт #${st.contact_id}`, tx)
+            } else {
+              const info = await tx.prepare('INSERT INTO client_identities (contact_id, provider, subject, created_at) VALUES (?, ?, ?, ?) RETURNING id')
+                .run(st.contact_id, slug, subject, ts)
+              await audit(systemReq, 'create', 'client_identities', info.lastInsertRowid, `${P.name} привязан из кабинета: контакт #${st.contact_id}`, tx)
+            }
           }
+          // Слепок согласия — только при linked (в том числе повторное согласие на ту же привязку: каждое согласие — своя строка, как у заявок).
+          await tx.prepare('INSERT INTO consents (contact_id, deal_id, project_id, requester, version, text, text_truncated, accepted_at, created_at, provider) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)')
+            .run(st.contact_id, contact.project_id, '', st.consent_version, st.consent_text, st.consent_text_truncated ? 1 : 0, st.consent_accepted_at || null, ts, slug)
           return { status: 'linked' }
         }
         // login: вход возможен только по привязке, созданной из кабинета по ключу, и только пока у клиента есть доступ.
@@ -245,7 +266,9 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
     const key = await resolveClientKey(db, req.body?.token, mskToday(), now())
     if (!key) return reply.code(404).send({ error: 'not_found' })
     await withMutation(async (tx) => {
+      // Отвязка — отзыв согласия: строка удаляется физически (ч. 5 ст. 21 152-ФЗ), слепку согласия — отметка конца.
       const res = await tx.prepare('DELETE FROM client_identities WHERE provider = ? AND contact_id = ?').run(slug, key.contact_id)
+      await closeBindingConsents(tx, key.contact_id, now())
       if (res?.changes) await audit(systemReq, 'delete', 'client_identities', key.contact_id, `${P.name} отвязан клиентом: контакт #${key.contact_id}`, tx)
     })
     return reply.code(204).send()

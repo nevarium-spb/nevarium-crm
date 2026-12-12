@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import staticPlugin from '@fastify/static'
+import { normalizeConsent } from './consent.js'
 import { DEFAULT_PROJECT_ID, DUMP_TABLES, DUMP_VERSION, PD_REQUEST_KINDS, WINBACK_STEPS, addWorkdays, buildDump, openDb, now, STAGES, TERMINAL_STAGES } from './db.js'
 import { withTransaction, resyncIdentitySequence, lockTablesForRestore, maintenanceBarrier, tryClaimIdempotencyKey } from './db-adapter.js'
 import { hashPassword, verifyPassword, fakeVerifyDelay, verifyOrFake, signToken, verifyToken, reserveVerify, loginSucceeded, sleep, admitLoginRequest, releaseLoginRequest, SESSION_TTL_DAYS, MIN_PASSWORD_LENGTH, MIN_ADMIN_PASSWORD_LENGTH } from './auth.js'
@@ -62,6 +63,18 @@ const NVIZOR_APP_TOKEN = trim(process.env.NVIZOR_APP_TOKEN, 200) || null
 // База личной ссылки клиента в кабинет на сайте Визора (ADR-019): ссылка — «<база>/#/c/<ключ>».
 const CLIENT_CABINET_URL = (trim(process.env.CLIENT_CABINET_URL, 300) || 'https://nevarium-vizor.ru').replace(/\/+$/, '')
 
+/**
+ * Журнал запросов Fastify без персональных данных (задание сайта 2026-12-11): по умолчанию он пишет на каждый запрос полный адрес
+ * (с параметрами: `code`, `state`, `device_id` возврата от Яндекса и VK) и IP клиента — в лог платформы. Оставляем метод и путь без
+ * части после `?`; IP и порт не пишем. Логи ошибок и `app.log.*` это не меняет. `logger` — как у Fastify: false | true | объект настроек.
+ */
+export const safeReqSerializer = (req) => ({ method: req.method, url: String(req.url ?? '').split('?')[0] })
+export function safeLogger(logger) {
+  if (!logger) return logger
+  const base = logger === true ? {} : logger
+  return { ...base, serializers: { ...base.serializers, req: safeReqSerializer } }
+}
+
 // dbConfig (было dbFile — SQLite-путь; перевод на Postgres, план в nevarium-lab#3):
 // строка подключения (DATABASE_URL, прод) ИЛИ уже готовый Pool-совместимый объект
 // (тесты — pg-mem). Без аргумента openDb() сама берёт process.env.DATABASE_URL.
@@ -79,7 +92,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
   // (его инъекция остаётся левее доверенного хопа). Если у Timeweb окажется больше
   // хопов, req.ip выродится в общий IP прокси — антиспам станет глобальнее, не
   // слабее. Подкручивается переменной TRUST_PROXY_HOPS без правки кода.
-  const app = Fastify({ logger, trustProxy })
+  const app = Fastify({ logger: safeLogger(logger), trustProxy })
   app.register(cookie)
   app.decorate('db', db)
 
@@ -1490,7 +1503,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     const PLAIN_COLS = {
       pd_requests: ['contact_id', 'kind', 'status', 'requester', 'note', 'source', 'project_id', 'due_date', 'resolved_at', 'resolved_by', 'verified_at', 'verified_by', 'verified_method', 'created_at', 'updated_at'],
       audit_log: ['user_id', 'user_email', 'action', 'entity', 'entity_id', 'detail', 'created_at'],
-      consents: ['contact_id', 'deal_id', 'project_id', 'requester', 'version', 'text', 'text_truncated', 'accepted_at', 'created_at'],
+      consents: ['contact_id', 'deal_id', 'project_id', 'requester', 'version', 'text', 'text_truncated', 'accepted_at', 'created_at', 'provider', 'unlinked_at'],
       nvizor_free_reports: ['record_id', 'object_ref', 'client_name', 'phone_key', 'devices', 'locations', 'photo_hashes', 'used_at', 'created_at'],
       entitlements: ['contact_id', 'project_id', 'plan', 'starts_on', 'expires_on', 'period_days', 'checks_per_period', 'objects', 'stages', 'urgent', 'weekend', 'urgent_paid', 'weekend_paid',
         'parent_report', 'paid_amount', 'credited_from', 'status', 'note', 'reminded_for', 'created_at', 'updated_at'],
@@ -2278,6 +2291,9 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       await tx.prepare('DELETE FROM reports WHERE contact_id = ? AND number IN (SELECT number FROM reports WHERE contact_id = ?)').run(dropId, keepId)
       // Вход через сторонний аккаунт (ADR-029): один аккаунт у провайдера на клиента. Если привязка есть у обеих карточек —
       // остаётся основная, присоединяемая снимается (слияние не блокируем); иначе она переезжает как есть.
+      // Слепок согласия снятой привязки переезжает вместе с остальными согласиями, но с отметкой конца (задание сайта 2026-12-11).
+      await tx.prepare(`UPDATE consents SET unlinked_at = ? WHERE contact_id = ? AND provider <> '' AND unlinked_at IS NULL
+        AND provider IN (SELECT provider FROM client_identities WHERE contact_id = ?)`).run(ts, dropId, keepId)
       await tx.prepare('DELETE FROM client_identities WHERE contact_id = ? AND provider IN (SELECT provider FROM client_identities WHERE contact_id = ?)').run(dropId, keepId)
       for (const table of MERGE_TABLES) {
         const res = await tx.prepare(`UPDATE ${table} SET contact_id = ? WHERE contact_id = ?`).run(keepId, dropId)
@@ -2543,14 +2559,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       // раунд 25 требовал потолок. textTruncated (миграция v11 → consents.text_truncated)
       // разрешает оба разом — потолок остаётся (защищает диск), но факт обрезки
       // записывается рядом с самим текстом, а не теряется молча.
-      const CONSENT_TEXT_MAX = 20000
-      const rawConsentText = typeof consentIn.text === 'string' ? consentIn.text.trim() : ''
-      const consent = {
-      version: typeof consentIn.version === 'string' ? trim(consentIn.version, 200) : '',
-      text: rawConsentText.slice(0, CONSENT_TEXT_MAX),
-      textTruncated: rawConsentText.length > CONSENT_TEXT_MAX,
-      acceptedAt: typeof consentIn.accepted_at === 'string' ? trim(consentIn.accepted_at, 64) : '',
-      }
+      const consent = normalizeConsent(consentIn)
       if (!contactInfo && name === 'Без имени') {
       await idempotencyFinish(claim.id, 204)
       return reply.code(204).send()

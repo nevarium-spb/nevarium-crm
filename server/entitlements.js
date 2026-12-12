@@ -415,6 +415,29 @@ export async function liftLinkExpiry(tx, contactId, today) {
   return res?.changes ?? 0
 }
 
+/**
+ * Привязка входа снята (отвязка, «Отозвать все ссылки», конец доступа, слияние) — отметить конец у слепков согласия
+ * (задание сайта 2026-12-11). Отмечаются открытые слепки тех провайдеров, привязки к которым у контакта больше нет; сам слепок
+ * остаётся доказательством прежнего согласия (ч. 3 ст. 9 152-ФЗ) и уходит вместе с контактом, как любое согласие.
+ */
+export async function closeBindingConsents(tx, contactId, ts) {
+  const res = await tx.prepare(`UPDATE consents SET unlinked_at = ? WHERE contact_id = ? AND provider <> '' AND unlinked_at IS NULL
+    AND provider NOT IN (SELECT provider FROM client_identities WHERE contact_id = ?)`).run(ts, contactId, contactId)
+  return res?.changes ?? 0
+}
+
+/**
+ * Конец доступа — конец привязки (задание сайта 2026-12-11; ч. 7 ст. 5, ч. 4 ст. 21 152-ФЗ): если у клиента не осталось ни действующего
+ * тарифа, ни живой ссылки, привязки входа и незавершённые входы удаляются. Возвращает число удалённых привязок.
+ */
+export async function dropBindingsWithoutAccess(tx, contactId, today, ts) {
+  if ((await clientAccessFor(tx, contactId, today)).ok) return 0
+  const n = (await tx.prepare('DELETE FROM client_identities WHERE contact_id = ?').run(contactId))?.changes ?? 0
+  await tx.prepare('DELETE FROM oauth_states WHERE contact_id = ?').run(contactId)
+  await closeBindingConsents(tx, contactId, ts)
+  return n
+}
+
 /** Удаление вместе с контактом (152-ФЗ): вызывается внутри транзакции удаления/обезличивания. */
 export async function deleteEntitlementsForContact(tx, contactId, phones = []) {
   await tx.prepare('DELETE FROM client_links WHERE contact_id = ?').run(contactId)
@@ -833,7 +856,9 @@ export function registerEntitlementRoutes(app, deps) {
       const count = res?.changes ?? 0
       // Отозвать всё = закрыть доступ полностью: привязка Яндекс ID тоже снимается, иначе по ней можно войти заново (ADR-029).
       const unlinked = (await tx.prepare('DELETE FROM client_identities WHERE contact_id = ?').run(contactId))?.changes ?? 0
-      await audit(req, 'update', 'client_links', contactId, `ссылки в кабинет отозваны: ${count} действующих → 0${unlinked ? `; вход через Яндекс ID отвязан: ${unlinked}` : ''}`, tx)
+      await tx.prepare('DELETE FROM oauth_states WHERE contact_id = ?').run(contactId)
+      await closeBindingConsents(tx, contactId, now())
+      await audit(req, 'update', 'client_links', contactId, `ссылки в кабинет отозваны: ${count} действующих → 0${unlinked ? `; вход через Яндекс ID / VK ID отвязан: ${unlinked}` : ''}`, tx)
       return count
     })
     return { ok: true, revoked: n }
@@ -896,6 +921,14 @@ export async function purgeExpiredClientLinks(db, { withMutation, now, today }) 
       await tx.prepare('DELETE FROM client_links WHERE id = ?').run(r.id)
       await tx.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(null, 'system', 'delete', 'client_links', r.id, `ссылка в кабинет Free удалена по сроку (до ${r.expires_on}), контакт #${r.contact_id}`, ts)
+    }
+    // Доступ кончился — привязка входа уходит вместе с ним (задание сайта 2026-12-11). Если у клиента есть тариф или другая живая ссылка — остаётся.
+    for (const contactId of new Set(rows.map((r) => r.contact_id))) {
+      const dropped = await dropBindingsWithoutAccess(tx, contactId, today, ts)
+      if (dropped) {
+        await tx.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(null, 'system', 'delete', 'client_identities', contactId, `вход через Яндекс ID / VK ID отвязан по концу доступа: ${dropped}, контакт #${contactId}`, ts)
+      }
     }
     return rows.length
   })

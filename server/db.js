@@ -224,7 +224,8 @@ const DEMO_FILTERED = new Set()
 // v8 (2026-10-17): у deals колонки plan/invoice_channel/invoice_contact (заявка сайта Визора).
 // v11 (2026-10-23): у deals колонки источника channel/utm_source/utm_medium/utm_campaign/ref_host/landing (ADR-027).
 // v12 (2026-11-01): таблица client_identities и колонки client_links.kind/expires_at (вход клиента через Яндекс ID, ADR-029).
-export const DUMP_VERSION = 12
+// v13 (2026-12-11): у consents колонки provider/unlinked_at (согласие на привязку Яндекс ID / VK ID).
+export const DUMP_VERSION = 13
 
 /**
  * Дамп — ОДИН согласованный снимок базы, не серия независимых чтений

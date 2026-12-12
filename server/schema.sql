@@ -308,6 +308,12 @@ CREATE TABLE IF NOT EXISTS oauth_states (
 );
 -- Провайдер входа (yandex | vk, ADR-031): значение из потока одного провайдера у другого не принимается. Пустое — записи до ADR-031, живут минуты.
 ALTER TABLE oauth_states ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT '';
+-- Слепок согласия на привязку (задание сайта 2026-12-11): держится вместе с `state` (≤ 10 минут) и переносится в `consents`
+-- только при успешной привязке; при отказе, ошибке и истечении уходит вместе со строкой.
+ALTER TABLE oauth_states ADD COLUMN IF NOT EXISTS consent_version TEXT NOT NULL DEFAULT '';
+ALTER TABLE oauth_states ADD COLUMN IF NOT EXISTS consent_text TEXT NOT NULL DEFAULT '';
+ALTER TABLE oauth_states ADD COLUMN IF NOT EXISTS consent_text_truncated INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE oauth_states ADD COLUMN IF NOT EXISTS consent_accepted_at TEXT;
 
 -- Фото объекта из формы заявки сайта Визора (ADR-022). Файлы — в приватном бакете S3 Timeweb, здесь только
 -- описание; в дамп НЕ входят (файлы слишком велики), а импорт дампа удаляет все фото (id контактов
@@ -510,6 +516,11 @@ CREATE TABLE IF NOT EXISTS consents (
   accepted_at TEXT,
   created_at TEXT NOT NULL
 );
+-- Согласие на привязку входа (Яндекс ID / VK ID, задание сайта 2026-12-11): provider = 'yandex' | 'vk'; пусто — согласие из заявки.
+-- unlinked_at — когда привязка снята (отвязка клиентом, «Отозвать все ссылки», конец доступа, слияние). Слепок после этого
+-- остаётся как доказательство прежнего согласия (ч. 3 ст. 9 152-ФЗ), номера аккаунта в нём нет; уходит с контактом, как любое согласие.
+ALTER TABLE consents ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT '';
+ALTER TABLE consents ADD COLUMN IF NOT EXISTS unlinked_at TEXT;
 
 -- Выданные бесплатные отчёты тарифа Free настольного приложения NVizor (Невариум
 -- Визор) — общая история для всех ПК эксперта, см. server/nvizor.js. Отдельная

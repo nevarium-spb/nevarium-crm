@@ -3,7 +3,10 @@
 import pg from 'pg'
 import { newDb } from 'pg-mem'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { buildApp } from './app.js'
+import { Writable } from 'node:stream'
+import { buildApp, mskToday } from './app.js'
+import { withTransaction } from './db-adapter.js'
+import { purgeExpiredClientLinks } from './entitlements.js'
 import { hashPassword, resetThrottle } from './auth.js'
 import { now } from './db.js'
 
@@ -13,6 +16,8 @@ const PHONE = '+79215551488'
 const PHONE2 = '+79215552299'
 const ACCOUNT_A = '1000000001'
 const ACCOUNT_B = '1000000002'
+// Слепок согласия на привязку (задание сайта 2026-12-11) — без него start с intent: 'link' отвечает 400.
+const CONSENT = { version: '1 ноября 2026 года', text: 'ТЕСТ: я даю согласие на обработку номера аккаунта для входа в кабинет', accepted_at: '2026-12-11T10:00:00.000Z' }
 
 // TEST_DATABASE_URL — тот же набор на настоящем Postgres (внешние ключи, UNIQUE, блокировки FOR UPDATE и схему pg-mem проверяет не до конца),
 // своя схема на тест, как в merge.test.js и api.test.js.
@@ -100,7 +105,7 @@ async function viaYandex(body, { account = yandex.account, query = '' } = {}) {
   const params = new URLSearchParams(location.split('#/yandex?')[1])
   return { state, status: params.get('status'), ticket: params.get('ticket'), location, cb }
 }
-const link = (token, account) => viaYandex({ intent: 'link', token }, { account })
+const link = (token, account) => viaYandex({ intent: 'link', consent: CONSENT, token }, { account })
 const login = (account) => viaYandex({ intent: 'login' }, { account })
 const exchange = (ticket) => post('/api/client/auth/yandex/exchange', { ticket })
 async function sessionFor(account = ACCOUNT_A) {
@@ -115,7 +120,7 @@ describe('не настроено', () => {
     await makeApp({ configured: false })
     await vizorClient()
     const token = await linkKey()
-    expect((await post('/api/client/auth/yandex/start', { intent: 'link', token })).statusCode).toBe(503)
+    expect((await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token })).statusCode).toBe(503)
     expect((await post('/api/client/auth/yandex/start', { intent: 'login' })).statusCode).toBe(503)
     expect((await summary(token)).json()).not.toHaveProperty('auth')
   })
@@ -124,7 +129,7 @@ describe('не настроено', () => {
 describe('start', () => {
   it('отдаёт адрес Яндекса: PKCE S256, точный redirect_uri, scope только login:avatar; в базе только хеш state', async () => {
     await vizorClient()
-    const res = await post('/api/client/auth/yandex/start', { intent: 'link', token: await linkKey() })
+    const res = await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token: await linkKey() })
     expect(res.statusCode).toBe(200)
     const url = new URL(res.json().url)
     expect(url.origin + url.pathname).toBe('https://oauth.yandex.ru/authorize')
@@ -142,8 +147,8 @@ describe('start', () => {
   it('чужой Origin и его отсутствие — 403, адрес возврата из тела запроса не принимается', async () => {
     await vizorClient()
     const token = await linkKey()
-    expect((await post('/api/client/auth/yandex/start', { intent: 'link', token }, 'https://evil.example')).statusCode).toBe(403)
-    expect((await post('/api/client/auth/yandex/start', { intent: 'link', token }, null)).statusCode).toBe(403)
+    expect((await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token }, 'https://evil.example')).statusCode).toBe(403)
+    expect((await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token }, null)).statusCode).toBe(403)
     await post('/api/client/auth/yandex/start', { intent: 'login', returnTo: 'https://evil.example', origin: 'https://evil.example' })
     expect((await app.db.prepare('SELECT return_origin FROM oauth_states').get()).return_origin).toBe(SITE)
   })
@@ -151,9 +156,9 @@ describe('start', () => {
   it('неверный, отозванный ключ — одинаковый 404; плохое намерение — 400', async () => {
     const id = await vizorClient()
     const token = await linkKey()
-    const wrong = await post('/api/client/auth/yandex/start', { intent: 'link', token: 'x'.repeat(43) })
+    const wrong = await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token: 'x'.repeat(43) })
     await crm('POST', `/api/crm/contacts/${id}/client-links/revoke-all`)
-    const revoked = await post('/api/client/auth/yandex/start', { intent: 'link', token })
+    const revoked = await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token })
     expect(wrong.statusCode).toBe(404)
     expect(revoked.statusCode).toBe(404)
     expect(revoked.body).toBe(wrong.body)
@@ -200,7 +205,7 @@ describe('привязка из кабинета', () => {
       const res = await app.inject({ method: 'GET', url })
       expect(res.headers.location).toBe(`${SITE}/#/yandex?status=error`)
     }
-    const started = await post('/api/client/auth/yandex/start', { intent: 'link', token })
+    const started = await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token })
     const state = new URL(started.json().url).searchParams.get('state')
     await app.db.prepare('UPDATE oauth_states SET expires_at = ?').run('2000-01-01T00:00:00.000Z')
     const res = await app.inject({ method: 'GET', url: `/api/client/auth/yandex/callback?code=c&state=${state}` })
@@ -211,8 +216,8 @@ describe('привязка из кабинета', () => {
   it('отказ в Яндексе — denied; сбой обмена кода и ответ без id — error', async () => {
     await vizorClient()
     const token = await linkKey()
-    expect((await viaYandex({ intent: 'link', token }, { query: '&error=access_denied' })).status).toBe('denied')
-    expect((await viaYandex({ intent: 'link', token }, { query: '&error=server_error' })).status).toBe('error')
+    expect((await viaYandex({ intent: 'link', consent: CONSENT, token }, { query: '&error=access_denied' })).status).toBe('denied')
+    expect((await viaYandex({ intent: 'link', consent: CONSENT, token }, { query: '&error=server_error' })).status).toBe('error')
     yandex.tokenStatus = 400
     expect((await link(token)).status).toBe('error')
     yandex.tokenStatus = 200
@@ -371,7 +376,7 @@ describe('152-ФЗ: идентификатор аккаунта — ПДн', () 
     await link(ta)
     const b = await vizorClient('Второй', PHONE2)
     await link(await linkKey(PHONE2), ACCOUNT_B)
-    await post('/api/client/auth/yandex/start', { intent: 'link', token: ta })
+    await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token: ta })
     expect((await crm('POST', `/api/crm/contacts/${a}/anonymize`)).statusCode).toBe(200)
     expect(await app.db.prepare('SELECT contact_id FROM client_identities').all()).toEqual([{ contact_id: b }])
     expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM oauth_states WHERE contact_id = ?').get(a)).c)).toBe(0)
@@ -390,6 +395,142 @@ describe('152-ФЗ: идентификатор аккаунта — ПДн', () 
     const { token: session } = (await exchange(l.ticket)).json()
     const journal = JSON.stringify(await app.db.prepare('SELECT detail FROM audit_log').all())
     for (const secret of [ACCOUNT_A, r.state, l.ticket, session, 'yandex-access-token', 'the-code']) expect(journal).not.toContain(secret)
+  })
+})
+
+describe('согласие на привязку (задание сайта 2026-12-11)', () => {
+  const consents = () => app.db.prepare("SELECT contact_id, deal_id, project_id, requester, version, text, text_truncated, accepted_at, provider, unlinked_at FROM consents WHERE provider <> '' ORDER BY id").all()
+  const start = (body) => post('/api/client/auth/yandex/start', body)
+
+  it('start link без согласия или с пустым текстом — 400 consent_required, ничего не начато; login согласия не требует', async () => {
+    await vizorClient()
+    const token = await linkKey()
+    for (const consent of [undefined, null, 'да', { ...CONSENT, text: '   ' }, { version: CONSENT.version, accepted_at: CONSENT.accepted_at }]) {
+      const res = await start({ intent: 'link', token, consent })
+      expect(res.statusCode).toBe(400)
+      expect(res.json().error).toBe('consent_required')
+    }
+    expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM oauth_states').get()).c)).toBe(0)
+    expect((await start({ intent: 'login' })).statusCode).toBe(200)
+  })
+
+  it('linked: слепок в consents с пометкой сервиса и проектом карточки; state со слепком погашен', async () => {
+    const id = await vizorClient()
+    const r = await link(await linkKey())
+    expect(r.status).toBe('linked')
+    const project = (await app.db.prepare('SELECT project_id FROM contacts WHERE id = ?').get(id)).project_id
+    expect(await consents()).toEqual([{ contact_id: id, deal_id: null, project_id: project, requester: '', version: CONSENT.version, text: CONSENT.text,
+      text_truncated: 0, accepted_at: CONSENT.accepted_at, provider: 'yandex', unlinked_at: null }])
+    expect(Number((await app.db.prepare("SELECT COUNT(*) c FROM oauth_states WHERE kind = 'state'").get()).c)).toBe(0)
+  })
+
+  it('denied, error и already_linked — слепок не сохраняется', async () => {
+    await vizorClient()
+    const token = await linkKey()
+    expect((await viaYandex({ intent: 'link', consent: CONSENT, token }, { query: '&error=access_denied' })).status).toBe('denied')
+    yandex.tokenStatus = 500
+    expect((await link(token)).status).toBe('error')
+    yandex.tokenStatus = 200
+    expect(await consents()).toEqual([])
+    await link(token, ACCOUNT_A)
+    await vizorClient('Второй', PHONE2)
+    expect((await link(await linkKey(PHONE2), ACCOUNT_A)).status).toBe('already_linked')
+    expect((await consents()).map((c) => c.contact_id)).toHaveLength(1)
+  })
+
+  it('длинный текст — обрезка видна (text_truncated), тело до 64 КБ принимается', async () => {
+    await vizorClient()
+    const r = await viaYandex({ intent: 'link', token: await linkKey(), consent: { ...CONSENT, text: 'я'.repeat(20001) } })
+    expect(r.status).toBe('linked')
+    const [c] = await consents()
+    expect(c.text.length).toBe(20000)
+    expect(c.text_truncated).toBe(1)
+  })
+
+  it('отвязка: строка привязки удалена физически, слепок остаётся с отметкой конца; повторная привязка — новый слепок', async () => {
+    await vizorClient()
+    const token = await linkKey()
+    await link(token)
+    expect((await post('/api/client/auth/yandex/unlink', { token })).statusCode).toBe(204)
+    expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM client_identities').get()).c)).toBe(0)
+    let rows = await consents()
+    expect(rows).toHaveLength(1)
+    expect(rows[0].unlinked_at).toBeTruthy()
+    expect(rows[0].text).toBe(CONSENT.text)
+    await link(token)
+    rows = await consents()
+    expect(rows.map((c) => Boolean(c.unlinked_at))).toEqual([true, false])
+  })
+
+  it('перепривязка другого аккаунта закрывает прежний слепок; повтор той же пары — ещё одно согласие, оба открыты', async () => {
+    await vizorClient()
+    const token = await linkKey()
+    await link(token, ACCOUNT_A)
+    await link(token, ACCOUNT_A)
+    expect((await consents()).map((c) => Boolean(c.unlinked_at))).toEqual([false, false])
+    await link(token, ACCOUNT_B)
+    expect((await consents()).map((c) => Boolean(c.unlinked_at))).toEqual([true, true, false])
+  })
+
+  it('«Отозвать все ссылки» закрывает слепок', async () => {
+    const id = await vizorClient()
+    await link(await linkKey())
+    await crm('POST', `/api/crm/contacts/${id}/client-links/revoke-all`)
+    expect((await consents())[0].unlinked_at).toBeTruthy()
+  })
+
+  it('конец доступа Free: ночная уборка удаляет привязку и незавершённые входы, слепку — отметка конца; с тарифом привязка остаётся', async () => {
+    const mutation = (fn) => withTransaction(app.db.pool, fn)
+    const a = await vizorClient('Первый', PHONE)
+    const ta = await linkKey(PHONE)
+    await link(ta, ACCOUNT_A)
+    await start({ intent: 'link', consent: CONSENT, token: ta }) // незавершённый вход — тоже уходит
+    const b = await vizorClient('Второй', PHONE2)
+    await link(await linkKey(PHONE2), ACCOUNT_B)
+    await crm('POST', '/api/crm/entitlements', { contact_id: b, plan: 'repair' })
+    await app.db.prepare("UPDATE client_links SET expires_on = '2000-01-01' WHERE kind = 'link'").run()
+    // Обе ссылки истекли, но у второго клиента действующий тариф — доступ у него есть, привязка остаётся.
+    expect(await purgeExpiredClientLinks(app.db, { withMutation: mutation, now, today: mskToday() })).toBe(2)
+    expect(await app.db.prepare('SELECT contact_id FROM client_identities').all()).toEqual([{ contact_id: b }])
+    expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM oauth_states WHERE contact_id = ?').get(a)).c)).toBe(0)
+    const rows = await consents()
+    expect(rows.find((c) => c.contact_id === a).unlinked_at).toBeTruthy()
+    expect(rows.find((c) => c.contact_id === b).unlinked_at).toBeNull()
+    const log = JSON.stringify(await app.db.prepare("SELECT detail FROM audit_log WHERE entity = 'client_identities' AND action = 'delete'").all())
+    expect(log).toContain(`контакт #${a}`)
+    expect(log).not.toContain(ACCOUNT_A)
+  })
+
+  it('удаление контакта удаляет слепок, обезличивание стирает его содержимое', async () => {
+    const a = await vizorClient('Первый', PHONE)
+    await link(await linkKey(PHONE), ACCOUNT_A)
+    const b = await vizorClient('Второй', PHONE2)
+    await link(await linkKey(PHONE2), ACCOUNT_B)
+    await crm('POST', `/api/crm/contacts/${a}/anonymize`)
+    const anon = (await consents()).find((c) => c.contact_id === a)
+    expect([anon.version, anon.text, anon.accepted_at]).toEqual(['', '', null])
+    for (const d of await app.db.prepare('SELECT id FROM deals WHERE contact_id = ?').all(b)) await crm('DELETE', `/api/crm/deals/${d.id}`)
+    expect((await crm('DELETE', `/api/crm/contacts/${b}`)).statusCode).toBe(200)
+    expect((await consents()).some((c) => c.contact_id === b)).toBe(false)
+  })
+})
+
+describe('журнал запросов без параметров адреса и IP (задание сайта 2026-12-11)', () => {
+  it('в лог не попадают code, state, device_id и IP клиента — только метод и путь', async () => {
+    const lines = []
+    const stream = new Writable({ write(chunk, _enc, cb) { lines.push(String(chunk)); cb() } })
+    const pool = await makePool()
+    const logged = await buildApp({ dbConfig: pool, secure: false, nvizorToken: TOKEN, cabinetBaseUrl: SITE, logger: { level: 'info', stream } })
+    try {
+      await logged.ready()
+      await logged.inject({ method: 'GET', url: '/api/client/auth/yandex/callback?code=SECRET-CODE&state=SECRET-STATE&device_id=SECRET-DEVICE', remoteAddress: '203.0.113.77' })
+      const log = lines.join('')
+      expect(log).toContain('/api/client/auth/yandex/callback')
+      for (const secret of ['SECRET-CODE', 'SECRET-STATE', 'SECRET-DEVICE', '203.0.113.77', 'remoteAddress']) expect(log).not.toContain(secret)
+    } finally {
+      await logged.close()
+      await dropPool(pool)
+    }
   })
 })
 
@@ -420,20 +561,39 @@ describe('слияние дублей', () => {
     expect(res.statusCode, res.body).toBe(200)
     expect(await app.db.prepare('SELECT contact_id, subject FROM client_identities').all()).toEqual([{ contact_id: keep.id, subject: ACCOUNT_A }])
   })
+
+  it('слепки согласия переезжают; у снятой привязки присоединяемой карточки — отметка конца, у переехавшей — нет', async () => {
+    const consent = (contactId, provider) => app.db.prepare("INSERT INTO consents (contact_id, project_id, requester, version, text, created_at, provider) VALUES (?, 2, '', 'v', 'ТЕСТ', ?, ?)")
+      .run(contactId, now(), provider)
+    const keep = await contact('Основной', '+7 900 111-22-33')
+    const drop = await contact('Лишний', '89001112233')
+    await identity(keep.id, ACCOUNT_A)
+    await identity(drop.id, ACCOUNT_B)
+    await app.db.prepare('INSERT INTO client_identities (contact_id, provider, subject, created_at) VALUES (?,?,?,?)').run(drop.id, 'vk', '777', now())
+    await consent(keep.id, 'yandex')
+    await consent(drop.id, 'yandex')
+    await consent(drop.id, 'vk')
+    expect((await crm('POST', `/api/crm/contacts/${keep.id}/merge`, { from_id: drop.id })).statusCode).toBe(200)
+    const rows = await app.db.prepare("SELECT contact_id, provider, unlinked_at FROM consents WHERE provider <> '' ORDER BY id").all()
+    expect(rows.map((r) => [r.contact_id, r.provider, Boolean(r.unlinked_at)])).toEqual([[keep.id, 'yandex', false], [keep.id, 'yandex', true], [keep.id, 'vk', false]])
+  })
 })
 
-describe('дамп (v12)', () => {
+describe('дамп (v13)', () => {
   it('экспорт → импорт сохраняет привязки; незавершённые входы стираются', async () => {
     const id = await vizorClient()
     await link(await linkKey())
     await post('/api/client/auth/yandex/start', { intent: 'login' })
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(12)
+    expect(dump.version).toBe(13)
     expect(dump.client_identities).toHaveLength(1)
     expect(dump).not.toHaveProperty('oauth_states')
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)
     expect(await app.db.prepare('SELECT contact_id, subject FROM client_identities').all()).toEqual([{ contact_id: id, subject: ACCOUNT_A }])
     expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM oauth_states').get()).c)).toBe(0)
+    // Слепок согласия на привязку (v13): пометка сервиса переживает восстановление.
+    expect(await app.db.prepare("SELECT contact_id, provider, text, unlinked_at FROM consents WHERE provider <> ''").all())
+      .toEqual([{ contact_id: id, provider: 'yandex', text: CONSENT.text, unlinked_at: null }])
   })
 
   it('старый дамп (v11, без client_identities) восстанавливается и чистит привязки — без падения на внешнем ключе', async () => {

@@ -16,10 +16,10 @@
   «заменено», план в `nevarium-lab#3`), фронт: React + react-router + Vite (`src/crm/`).
 - `node server/dev.js` — бэкенд :3001 (требует `DATABASE_URL` в окружении — SQLite-файла по
   умолчанию больше нет). `npm run dev` — фронт :5173 (прокси `/api`→:3001).
-- `npm test` — 526 тестов на `pg-mem` (`server/tectum.test.js`, `server/api.test.js`, `server/nvizor.test.js`, `server/merge.test.js`, `server/uploads.test.js`,
+- `npm test` — 537 тестов на `pg-mem` (`server/tectum.test.js`, `server/intake.test.js`, `server/api.test.js`, `server/nvizor.test.js`, `server/merge.test.js`, `server/uploads.test.js`,
   `server/entitlements.test.js`, `server/account.test.js`, `server/lead-fields.test.js`, `server/photos.test.js`,
-  `server/launch-dump.test.js`, `server/analytics.test.js`, `server/client-auth.test.js`, `server/client-auth-vk.test.js`, `src/crm/neva/parser.test.js`): 519 зелёный + 7
-  намеренно пропущенных (все в `api.test.js`; сверено 2026-11-01 после слияния `feat/yandex-id`). Пропущенные проверяют то,
+  `server/launch-dump.test.js`, `server/analytics.test.js`, `server/client-auth.test.js`, `server/client-auth-vk.test.js`, `src/crm/neva/parser.test.js`): 530 зелёных + 7
+  намеренно пропущенных (все в `api.test.js`; сверено 2026-12-11 после согласия на привязку, ADR-033). Пропущенные проверяют то,
   чего `pg-mem` не эмулирует: реальный откат транзакции, принадлежность запроса
   соединению (его connect() отдаёт сам пул), SQLSTATE у ошибок и ожидание блокировок.
 - **`TEST_DATABASE_URL` — прогон того же набора на настоящем Postgres**, где эти семь
@@ -219,6 +219,11 @@
   окружении только `VK_OAUTH_CLIENT_ID`; хост VK — `id.vk.ru`; scope не передаётся (по умолчанию `vkid.personal_info`: имя, пол, фото, дата рождения — клиент видит это на
   экране согласия, CRM читает только `user_id`). Обмен: `device_id` из адреса возврата + `state` обязательны, `state` в ответе сверяется. `oauth_states.provider` — значение
   одного провайдера у другого не принимается. Новый провайдер = запись в `PROVIDERS` + настройка в `buildApp` + строка в `authProviders`; идентификатор аккаунта VK — тоже ПДн.
+- **Согласие на привязку Яндекс ID / VK ID** (ADR-033, задание сайта 2026-12-11): `start` с `intent: 'link'` без `consent` — `400 consent_required`; разбор согласия —
+  ТОЛЬКО `server/consent.js` (общий с заявкой). Слепок ждёт в `oauth_states.consent_*` и пишется в `consents` с `provider` только при `linked`. Любое снятие привязки (отвязка,
+  отзыв ссылок, конец доступа в ночной уборке, слияние) — `DELETE` из `client_identities` + `consents.unlinked_at` (`closeBindingConsents`, `dropBindingsWithoutAccess` в
+  `entitlements.js`); слепок не удаляется, уходит с контактом. Журнал запросов Fastify — без параметров адреса и IP (`safeLogger` в `app.js`): не возвращай стандартный
+  сериализатор, в адресе возврата от провайдеров `code`/`state`/`device_id`.
 - **Вход клиента в кабинет через Яндекс ID** (`server/client-auth.js`, ADR-029, задание сайта 2026-11-01). Привязка — только из кабинета по
   ключу ссылки; `start`/`callback`/`exchange`/`unlink` под `/api/client/auth/yandex/`. От Яндекса храним ТОЛЬКО `id` аккаунта (`client_identities.subject` —
   ПДн: уходит с контактом при удалении и обезличивании, входит в дамп v12, переезжает при слиянии) — НЕ логин, имя, почту, токены; `code`/`state`/`ticket`/
