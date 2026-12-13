@@ -218,6 +218,8 @@ export const DUMP_TABLES = ['contacts', 'deals', 'consents', 'tasks', 'interacti
   'entitlements', 'entitlement_checks', 'client_links',
   // Привязки входа клиента через Яндекс ID (v12, ADR-029): после client_links, до настроек; ссылаются на contacts.
   'client_identities',
+  // Сводка сделок удалённых клиентов (v15, ADR-035): ссылается только на projects.
+  'deal_totals',
   // Настройки CRM (v7, ADR-020).
   'settings']
 
@@ -251,7 +253,8 @@ const DEMO_FILTERED = new Set()
 // v12 (2026-11-01): таблица client_identities и колонки client_links.kind/expires_at (вход клиента через Яндекс ID, ADR-029).
 // v13 (2026-12-11): у consents колонки provider/unlinked_at (согласие на привязку Яндекс ID / VK ID).
 // v14 (2026-12-13): у audit_log колонка contact_id (номер карточки в журнале стирается с её удалением, ADR-034).
-export const DUMP_VERSION = 14
+// v15 (2026-12-13): таблица deal_totals (сводка сделок удалённых клиентов) и колонка pd_requests.erased_at (ADR-035).
+export const DUMP_VERSION = 15
 
 /**
  * Дамп — ОДИН согласованный снимок базы, не серия независимых чтений

@@ -509,10 +509,10 @@ describe('удаление: строка и объект не расходятс
     expect(s3.store.size).toBe(0)
   })
 
-  it('обезличивание контакта стирает его фото', async () => {
+  it('удаление по требованию стирает фото клиента (ADR-035)', async () => {
     await leadWithPhotos(2)
     const contact = await one('SELECT id FROM contacts')
-    expect((await crm('POST', `/api/crm/contacts/${contact.id}/anonymize`)).statusCode).toBe(200)
+    expect((await crm('POST', `/api/crm/contacts/${contact.id}/erase`)).statusCode).toBe(200)
     expect(await count('lead_photos')).toBe(0)
     expect(await count('lead_intake')).toBe(0)
     await app.photoSweep()

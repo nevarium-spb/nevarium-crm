@@ -4,7 +4,7 @@ import { api, repo } from '../api.js'
 import { Modal, apiErrorToast, fmtDate, onRefresh, relTime, toast } from '../ui.jsx'
 
 // Раздел исполняет обещание политики ПДн: запрос субъекта → срок 10 рабочих дней →
-// обезличивание. Срок жёсткий и юридический, поэтому просроченные показываем первыми
+// удаление данных клиента (ADR-035; раньше — обезличивание). Срок жёсткий и юридический, поэтому просроченные показываем первыми
 // и красным: пропущенный срок — это повод для жалобы в Роскомнадзор.
 export default function Privacy({ user }) {
   const isAdmin = user.role === 'admin'
@@ -46,18 +46,18 @@ export default function Privacy({ user }) {
   const closed = useMemo(() => (data ?? []).filter((r) => !OPEN_STATUSES.includes(r.status)), [data])
   const overdue = open.filter((r) => today && r.due_date < today).length
 
-  const resolve = async (row, { anonymize }) => {
-    const what = anonymize
-      ? `Обезличить контакт «${row.contact_name}»?\n\nБудут стёрты имя, телефон, почта, заметки и переписка. Сделка и её стадия останутся для статистики. Отменить это будет нельзя.`
-      : 'Отметить запрос исполненным без обезличивания?'
+  const resolve = async (row, { erase }) => {
+    const what = erase
+      ? `Удалить все данные клиента «${row.contact_name}» и закрыть запрос?\n\nБудут удалены карточка, сделки, действия и переписка, задачи, согласия, фото и файлы, тарифы и ссылки в кабинет. Суммы сделок останутся только в итогах главной (проект, квартал, стадия). Отменить это будет нельзя.`
+      : 'Отметить запрос исполненным без удаления данных?'
     if (!window.confirm(what)) return
     try {
-      const res = await api(`/crm/pd-requests/${row.id}`, { method: 'PATCH', body: { status: 'done', anonymize } })
-      toast(res.anonymized ? 'Контакт обезличен, запрос закрыт' : 'Запрос закрыт')
+      const res = await api(`/crm/pd-requests/${row.id}`, { method: 'PATCH', body: { status: 'done', erase } })
+      toast(res.erased ? 'Данные клиента удалены, запрос закрыт' : 'Запрос закрыт')
       load()
     } catch (err) {
       if (err.data?.error === 'no_contact') toast('Сначала укажите, кто из контактов это', 'error')
-      else if (err.data?.error === 'kind_not_erasable') toast('Для такого вида запроса обезличивание не нужно', 'error')
+      else if (err.data?.error === 'kind_not_erasable') toast('Для такого вида запроса удаление не нужно', 'error')
       else if (err.data?.error === 'not_verified') toast('Сначала подтвердите личность отправителя', 'error')
       // Контакт перенесли в другой проект после того, как запрос к нему привязали:
       // сервер сверяет проект заново под блокировкой и отказывает. Без этой ветки
@@ -141,7 +141,7 @@ export default function Privacy({ user }) {
                   {row.status === 'pending_unverified' && (
                     <span className="row-meta" style={{ color: 'var(--danger, #e5484d)' }}> · личность не подтверждена</span>
                   )}
-                  {row.anonymized_at ? <span className="row-meta"> · уже обезличен</span> : null}
+                  {row.anonymized_at ? <span className="row-meta"> · обезличен ранее</span> : null}
                 </div>
                 <div className="row-meta">
                   {row.requester || '—'}
@@ -194,14 +194,14 @@ export default function Privacy({ user }) {
                     <span className="row-meta">сначала сопоставьте контакт</span>
                   )
                 ) : (
-                  isAdmin && ['delete', 'stop'].includes(row.kind) && row.contact_id && !row.anonymized_at && (
-                    <button className="btn danger" style={{ minHeight: 32, fontSize: 12 }} onClick={() => resolve(row, { anonymize: true })}>
-                      Обезличить и закрыть
+                  isAdmin && ['delete', 'stop'].includes(row.kind) && row.contact_id && (
+                    <button className="btn danger" style={{ minHeight: 32, fontSize: 12 }} onClick={() => resolve(row, { erase: true })}>
+                      Удалить данные и закрыть
                     </button>
                   )
                 )}
                 {row.status !== 'pending_unverified' && (
-                  <button className="btn" style={{ minHeight: 32, fontSize: 12 }} onClick={() => resolve(row, { anonymize: false })}>
+                  <button className="btn" style={{ minHeight: 32, fontSize: 12 }} onClick={() => resolve(row, { erase: false })}>
                     Исполнено
                   </button>
                 )}
@@ -221,7 +221,7 @@ export default function Privacy({ user }) {
                 <div className="row-name">{kinds[row.kind] ?? row.kind}</div>
                 <div className="row-meta">
                   {row.requester || '—'} · {row.status === 'done' ? 'исполнен' : 'отказ'} {row.resolved_at ? relTime(row.resolved_at) : ''}
-                  {row.anonymized_at ? ' · контакт обезличен' : ''}
+                  {row.erased_at ? ' · данные клиента удалены' : row.anonymized_at ? ' · контакт обезличен' : ''}
                   {verifiedLine(row) ? ` · ${verifiedLine(row)}` : ''}
                 </div>
               </div>

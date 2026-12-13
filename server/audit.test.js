@@ -125,20 +125,21 @@ describe('удаление контакта стирает номер карто
   })
 })
 
-describe('обезличивание стирает номер карточки в журнале', () => {
-  it('сделка остаётся, записи о ней и о карточке — без номеров; запись об обезличивании — без номера', async () => {
+describe('удаление по требованию стирает номер карточки в журнале (ADR-034, ADR-035)', () => {
+  it('сделка уходит в сводку, записи о ней и о карточке — без номеров; запись об удалении — без номера', async () => {
     const c = await contact()
     const deal = (await crm('POST', '/api/crm/deals', { title: 'ТЕСТ ремонт', contact_id: c.id, stage: 'Новый', amount: 1000 })).json().item
     await crm('PATCH', `/api/crm/deals/${deal.id}`, { stage: 'Переговоры' })
     await legacyRow('deals', deal.id, 'стадия до правки')
-    const res = await crm('POST', `/api/crm/contacts/${c.id}/anonymize`)
+    const res = await crm('POST', `/api/crm/contacts/${c.id}/erase`)
     expect(res.statusCode, res.body).toBe(200)
 
     expect(await traces(c.id)).toEqual([])
     expect((await all("SELECT entity_id, contact_id FROM audit_log WHERE entity = 'deals'")).every((r) => r.entity_id === null && r.contact_id === null)).toBe(true)
-    expect(await one("SELECT entity_id, contact_id, detail FROM audit_log WHERE action = 'anonymize'")).toEqual({ entity_id: null, contact_id: null, detail: 'исполнение запроса субъекта ПДн' })
-    // Сама сделка — ради воронки — на месте.
-    expect(await one('SELECT stage, contact_id FROM deals WHERE id = ?', deal.id)).toEqual({ stage: 'Переговоры', contact_id: c.id })
+    expect(await one("SELECT entity_id, contact_id, detail FROM audit_log WHERE action = 'delete' AND entity = 'contacts'"))
+      .toEqual({ entity_id: null, contact_id: null, detail: 'исполнение запроса субъекта ПДн: удаление; сделок в сводку: 1' })
+    expect(await one('SELECT id FROM deals WHERE id = ?', deal.id)).toBeFalsy()
+    expect(await one('SELECT stage, deals, amount FROM deal_totals')).toEqual({ stage: 'Переговоры', deals: 1, amount: 1000 })
   })
 
   it('запрос субъекта ПДн: запись о нём сохраняет номер запроса — это подтверждение исполнения', async () => {
@@ -146,20 +147,22 @@ describe('обезличивание стирает номер карточки 
     const created = await crm('POST', '/api/crm/pd-requests', { contact_id: c.id, kind: 'delete' })
     expect(created.statusCode, created.body).toBe(200)
     const reqId = created.json().id
-    const res = await crm('PATCH', `/api/crm/pd-requests/${reqId}`, { status: 'done', anonymize: true })
+    const res = await crm('PATCH', `/api/crm/pd-requests/${reqId}`, { status: 'done', erase: true })
     expect(res.statusCode, res.body).toBe(200)
     expect(await traces(c.id)).toEqual([])
     const rows = await all("SELECT entity_id FROM audit_log WHERE entity = 'pd_requests'")
     expect(rows.length).toBeGreaterThanOrEqual(1)
     expect(rows.every((r) => r.entity_id === reqId)).toBe(true)
+    expect(await one('SELECT contact_id, status FROM pd_requests WHERE id = ?', reqId)).toEqual({ contact_id: null, status: 'done' })
   })
 
-  it('повторное обезличивание стирает номер в записях, оставшихся от карточки, обезличенной до правки', async () => {
+  it('карточка, обезличенная до ADR-035, удаляется уборкой — номер стирается и в оставшихся записях', async () => {
     const c = await contact()
-    await crm('POST', `/api/crm/contacts/${c.id}/anonymize`)
+    await app.db.prepare("UPDATE contacts SET name = ?, phone = '', anonymized_at = ? WHERE id = ?").run(`Удалённый контакт #${c.id}`, now(), c.id)
     await legacyRow('client_links', 997, `ссылки в кабинет отозваны: контакт #${c.id}`)
-    await crm('POST', `/api/crm/contacts/${c.id}/anonymize`)
+    expect(await app.runRetentionSweep()).toMatchObject({ anonymized: 1, expired: 0, failed: 0 })
     expect(await traces(c.id)).toEqual([])
+    expect(await one('SELECT id FROM contacts WHERE id = ?', c.id)).toBeFalsy()
   })
 })
 
@@ -183,7 +186,7 @@ describe('дамп', () => {
   it('v14 несёт audit_log.contact_id, импорт своего экспорта его сохраняет', async () => {
     const c = await contact()
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(14)
+    expect(dump.version).toBe(15)
     expect(dump.audit_log.find((r) => r.entity === 'contacts').contact_id).toBe(c.id)
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)
     expect(await one("SELECT contact_id FROM audit_log WHERE entity = 'contacts' AND action = 'create'")).toEqual({ contact_id: c.id })

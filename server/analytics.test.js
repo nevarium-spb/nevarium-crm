@@ -207,12 +207,15 @@ describe('источник заявки и отчёт «канал → заяв�
     expect((await deals())[0].channel).toBe('referral')
   })
 
-  it('обезличивание стирает метки и страницу входа, канал и сайт-источник остаются (отчёт за прошлое не едет)', async () => {
+  it('удаление по требованию уносит сделку с метками (ADR-035): в сводке нет канала, меток и страницы входа', async () => {
     await build()
     await lead({ attribution: TG })
     const [d] = await deals()
-    expect((await crm('POST', `/api/crm/contacts/${d.contact_id}/anonymize`)).statusCode).toBe(200)
-    expect((await deals())[0]).toMatchObject({ channel: 'telegram', ref_host: 't.me', utm_source: '', utm_medium: '', utm_campaign: '', landing: '' })
+    expect((await crm('POST', `/api/crm/contacts/${d.contact_id}/erase`)).statusCode).toBe(200)
+    expect(await deals()).toHaveLength(0)
+    const totals = await app.db.prepare('SELECT * FROM deal_totals').all()
+    expect(totals).toHaveLength(1)
+    expect(Object.keys(totals[0]).sort()).toEqual(['amount', 'deals', 'id', 'project_id', 'quarter', 'stage'])
   })
 
   it('экспорт → импорт сохраняет источник сделки', async () => {

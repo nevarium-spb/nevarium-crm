@@ -120,12 +120,12 @@ describe('тариф и счёт в CRM', () => {
     expect(dash.inbox[0].deal_plan).toBe('monthly')
   })
 
-  it('обезличивание стирает контакт для счёта и канал, тариф остаётся', async () => {
+  it('удаление по требованию уносит сделку с контактом для счёта и тарифом (ADR-035)', async () => {
     await lead({ plan: 'repair', invoice_channel: 'telegram', invoice_contact: '@ivan_test' })
     const c = await one('SELECT id FROM contacts')
-    expect((await crm('POST', `/api/crm/contacts/${c.id}/anonymize`)).statusCode).toBe(200)
-    expect(await one('SELECT plan, invoice_channel, invoice_contact FROM deals')).toEqual({ plan: 'repair', invoice_channel: '', invoice_contact: '' })
-    expect((await one('SELECT messenger FROM contacts')).messenger).toBe('')
+    expect((await crm('POST', `/api/crm/contacts/${c.id}/erase`)).statusCode).toBe(200)
+    expect(Number((await one('SELECT COUNT(*) n FROM deals')).n)).toBe(0)
+    expect(Number((await one('SELECT COUNT(*) n FROM contacts')).n)).toBe(0)
   })
 
   it('экспорт → импорт сохраняет тариф и счёт сделки', async () => {

@@ -134,7 +134,7 @@ describe('NVizor: персональные данные и резервная к
     })
     expect(created.statusCode).toBeLessThan(300)
     const id = created.json().item.id
-    const anon = await app.inject({ method: 'POST', url: `/api/crm/contacts/${id}/anonymize`, headers: { cookie } })
+    const anon = await app.inject({ method: 'POST', url: `/api/crm/contacts/${id}/erase`, headers: { cookie } })
     expect(anon.statusCode).toBeLessThan(300)
     const left = await app.db.prepare('SELECT record_id FROM nvizor_free_reports').all()
     expect(left.map((r) => r.record_id)).toEqual(['rec-2'])

@@ -47,6 +47,23 @@ scheduleEntitlementReminders(app.db, {
   withMutation: (fn) => withTransaction(app.db.pool, async (tx) => { await maintenanceBarrier(tx); return fn(tx) }),
 })
 
+// Удаление карточек (ADR-035): обезличенные до ADR-035 (и вернувшиеся из старого дампа) и без обращений дольше 3 лет —
+// через минуту после старта и дальше раз в сутки по МСК. В лог — только код ошибки: текст ошибки Postgres может нести
+// номер карточки (ADR-034).
+let retentionDay = null
+const retentionTick = async () => {
+  const day = mskToday()
+  if (day === retentionDay) return
+  try {
+    await app.runRetentionSweep({ today: day })
+    retentionDay = day
+  } catch (err) {
+    app.log.error({ code: err.code }, 'retention sweep failed')
+  }
+}
+setTimeout(retentionTick, 60_000).unref()
+setInterval(retentionTick, 60 * 60_000).unref()
+
 const port = Number(process.env.PORT || 3001)
 app.listen({ port, host: '0.0.0.0' }).then(() => {
   app.log.info(`CRM API on :${port}`)

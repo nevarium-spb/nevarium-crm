@@ -8,7 +8,7 @@ import { withTransaction, resyncIdentitySequence, lockTablesForRestore, maintena
 import { hashPassword, verifyPassword, fakeVerifyDelay, verifyOrFake, signToken, verifyToken, reserveVerify, loginSucceeded, sleep, admitLoginRequest, releaseLoginRequest, SESSION_TTL_DAYS, MIN_PASSWORD_LENGTH, MIN_ADMIN_PASSWORD_LENGTH } from './auth.js'
 import { enqueue } from './telegram.js'
 import { registerNvizorRoutes, registerNvizorAdminRoutes, deleteNvizorFreeReportsForPhone } from './nvizor.js'
-import { registerEntitlementRoutes, deleteEntitlementsForContact } from './entitlements.js'
+import { registerEntitlementRoutes, deleteEntitlementsForContact, clientAccessFor } from './entitlements.js'
 import { registerYandexAuth, registerVkAuth } from './client-auth.js'
 import { createMailer } from './mailer.js'
 import { registerAccountRoutes, recordLogin } from './account.js'
@@ -625,7 +625,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
   // Пишем и в лог процесса (удобно смотреть вживую), и в таблицу — логи контейнера
   // на App Platform теряются при передеплое, а след нужен для проверки РКН (ADR-011).
   // runner — по умолчанию пул (db), но принимает tx: вызов ИЗНУТРИ чужой транзакции
-  // (PATCH /api/crm/pd-requests, anonymizeContact) обязан писать НА ТОМ ЖЕ соединении,
+  // (PATCH /api/crm/pd-requests, eraseContact) обязан писать НА ТОМ ЖЕ соединении,
   // что и остальные шаги — иначе (пул выдал бы отдельное соединение под каждый
   // запрос) запись аудита закоммитилась бы независимо от исхода транзакции, которую
   // она описывает: полдела отката, полдела нет. У better-sqlite3 (одно соединение
@@ -904,7 +904,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
    * клиентах просто забывают.
    * Повторно серию не создаём: если активная уже есть, значит сделку уже отказывали.
    */
-  /** `parentTx` (необязательный, как у audit()/anonymizeContact) — работать внутри уже
+  /** `parentTx` (необязательный, как у audit()/eraseContact) — работать внутри уже
    * открытой транзакции. Вложенных транзакций адаптер не поддерживает, поэтому свою
    * НЕ открываем, когда её нам передали. Проверка «активная серия уже есть» обязана
    * идти по тому же соединению, что и вставка, иначе она читает чужой снимок. */
@@ -1253,41 +1253,13 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         if (name === 'contacts') {
           const deals = (await tx.prepare('SELECT COUNT(*) c FROM deals WHERE contact_id = ?').get(id)).c
           if (Number(deals) > 0) { hasDeals = true; return }
-          // phone/email/messenger читаем ДО удаления строки — нужны ниже, чтобы найти
-          // осиротевшие legacy-восстановлением слепки согласия того же человека.
-          const c = await tx.prepare('SELECT phone, email, messenger, project_id FROM contacts WHERE id = ?').get(id)
+          // phone/email/messenger — ДО удаления: по ним находятся записи Free NVizor и осиротевшие слепки согласия.
+          const c = await tx.prepare('SELECT id, phone, email, messenger, project_id FROM contacts WHERE id = ?').get(id)
           // Номер карточки в журнале действий стирается вместе с ней (ADR-034) — ДО удаления задач, ссылок и фото: по ним
           // находятся записи журнала, написанные до появления audit_log.contact_id.
           await scrubContactAudit(tx, id)
-          await tx.prepare('DELETE FROM tasks WHERE contact_id = ?').run(id)
-          await tx.prepare('DELETE FROM interactions WHERE contact_id = ?').run(id)
-          // Фото заявок (ADR-022): строки — сразу, объекты из бакета — очередью в этой же транзакции.
-          await queuePhotoDeletion(tx, { contactId: id }, now())
-          await tx.prepare('DELETE FROM lead_intake WHERE contact_id = ?').run(id)
-          // Тарифы, выданные проверки и личные ссылки уходят вместе с контактом (ADR-019).
-          await deleteEntitlementsForContact(tx, id, c ? [c.phone, c.messenger] : [])
-          // Слепки согласия (независимая проверка, раунд 22): в отличие от анонимизации
-          // (anonymizeContact сохраняет обезличенный след), обычное удаление контакта —
-          // это «эту карточку не стоило заводить» (спам, ошибка), а не исполнение права
-          // на забвение. Оставлять requester (сырой email/телефон) после того, как сам
-          // контакт исчез, значило бы держать ПДн без контакта, который они описывают —
-          // и как раз тот путь, которым сотрудник мог бы попытаться почистить массовый
-          // спам, тихо не подчищая ПДн из consents. Удаляем целиком, тем же приёмом,
-          // что tasks/interactions строкой выше.
-          await tx.prepare('DELETE FROM consents WHERE contact_id = ?').run(id)
-          // Осиротевшие legacy-восстановлением строки того же человека (contact_id уже
-          // NULL — независимая проверка, раунд 23: тот же класс пропуска, что нашли в
-          // anonymizeContact раундом 21, но в этом отдельном пути удаления). orphanedConsentIds
-          // (определена ниже по файлу у phoneKey, но доступна здесь — function-декларация
-          // поднимается в область видимости buildApp) — С НОРМАЛИЗАЦИЕЙ ТЕЛЕФОНА, не точным
-          // совпадением строк (раунд 25: «+7 921…» и «89215551488» иначе не совпали бы).
-          // ВНУТРИ транзакции: orphanedConsentIds принимает queryable (tx), чтобы искать
-          // и удалять кандидатов на ТОМ ЖЕ соединении, что и остальная транзакция.
-          const orphanIds = c ? await orphanedConsentIds(tx, c.project_id, [c.phone, c.email, c.messenger]) : []
-          if (orphanIds.length) {
-            const marks = orphanIds.map(() => '?').join(',')
-            await tx.prepare(`DELETE FROM consents WHERE id IN (${marks})`).run(...orphanIds)
-          }
+          // Всё, что держится за карточку, — тем же кодом, что удаление по требованию (ADR-035); саму строку удаляет код ниже.
+          if (c) await deleteContactRows(tx, c, now())
         }
         if (name !== 'contacts') auditContactId = (await tx.prepare(`SELECT contact_id FROM ${name} WHERE id = ?`).get(id))?.contact_id ?? null
         if (name === 'deals') {
@@ -1367,7 +1339,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // Независимые запросы — параллельно (Promise.all), не последовательно: ни один
     // не зависит от результата другого, а сетевой round-trip к pg не бесплатен —
     // 10 запросов подряд ждать было бы вдесятеро дольше, чем дождаться их разом.
-    const [open, closed, inbox, tasksToday, cooling, activity, contactsCount, dealsCount, overdueCount, byProject, bySource] = await Promise.all([
+    const [open, closed, inbox, tasksToday, cooling, activity, contactsCount, dealsCount, overdueCount, byProject, bySource, totals] = await Promise.all([
       db
         // SUM(amount IS NULL) полагался на неявное bool→int SQLite — Postgres так не
         // умеет (SUM принимает только числовые типы, boolean не приводится сама).
@@ -1451,7 +1423,16 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       db
         .prepare(`SELECT source, COUNT(*) n FROM contacts WHERE created_at >= ? AND archived = 0 ${pf('AND project_id = ?')} GROUP BY source ORDER BY n DESC`)
         .all(since, ...arg),
+      // Сводка сделок удалённых клиентов (ADR-035): входит в «Оплачено»/«Проиграно» и «всего сделок», но не в воронку
+      // открытых — открытых сделок у удалённого клиента больше нет. SUM(BIGINT) в pg — numeric (строка): Number() ниже.
+      db.prepare(`SELECT stage, SUM(deals) n, SUM(amount) sum FROM deal_totals ${pf('WHERE project_id = ?')} GROUP BY stage`).all(...arg),
     ])
+    const erasedDeals = totals.reduce((a, r) => a + Number(r.n || 0), 0)
+    const terminal = TERMINAL_STAGES.map((s) => {
+      const live = closed.find((r) => r.stage === s)
+      const gone = totals.find((r) => r.stage === s)
+      return { stage: s, n: Number(live?.n || 0) + Number(gone?.n || 0), sum: Number(live?.sum || 0) + Number(gone?.sum || 0) }
+    })
 
     return {
       today,
@@ -1461,11 +1442,12 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       cooling,
       coolingDays: COOLING_DAYS,
       funnel: STAGES.filter((s) => !TERMINAL_STAGES.includes(s)).map((s) => open.find((r) => r.stage === s) || { stage: s, n: 0, sum: 0, noAmount: 0 }),
-      terminal: TERMINAL_STAGES.map((s) => closed.find((r) => r.stage === s) || { stage: s, n: 0, sum: 0 }),
+      terminal,
       activity,
       counts: {
         contacts: contactsCount.c,
-        deals: dealsCount.c,
+        deals: Number(dealsCount.c) + erasedDeals,
+        erasedDeals,
         overdue: overdueCount.c,
       },
       stats: {
@@ -1514,7 +1496,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     }
     // У таблиц вне ENTITIES нет конфига CRUD — перечисляем их колонки явно.
     const PLAIN_COLS = {
-      pd_requests: ['contact_id', 'kind', 'status', 'requester', 'note', 'source', 'project_id', 'due_date', 'resolved_at', 'resolved_by', 'verified_at', 'verified_by', 'verified_method', 'created_at', 'updated_at'],
+      pd_requests: ['contact_id', 'kind', 'status', 'requester', 'note', 'source', 'project_id', 'due_date', 'resolved_at', 'resolved_by', 'verified_at', 'verified_by', 'verified_method', 'erased_at', 'created_at', 'updated_at'],
       audit_log: ['user_id', 'user_email', 'action', 'entity', 'entity_id', 'detail', 'created_at', 'contact_id'],
       consents: ['contact_id', 'deal_id', 'project_id', 'requester', 'version', 'text', 'text_truncated', 'accepted_at', 'created_at', 'provider', 'unlinked_at'],
       nvizor_free_reports: ['record_id', 'object_ref', 'client_name', 'phone_key', 'devices', 'locations', 'photo_hashes', 'used_at', 'created_at'],
@@ -1524,6 +1506,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         'parent_report_number', 'urgent', 'weekend', 'issued_at', 'created_at'],
       client_links: ['contact_id', 'token_hash', 'created_at', 'revoked_at', 'last_used_at', 'expires_on', 'kind', 'expires_at'],
       client_identities: ['contact_id', 'provider', 'subject', 'created_at', 'last_login_at'],
+      deal_totals: ['project_id', 'quarter', 'stage', 'deals', 'amount'],
       settings: ['key', 'value', 'updated_at', 'updated_by'],
     }
     const allowedCols = (n) =>
@@ -1620,6 +1603,10 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
           .filter((n) => n !== 'client_identities' || Array.isArray(data.client_identities))
           // Настройки (v7, ADR-020) — как Free: дамп до их появления их не несёт, и текущие не стираем.
           .filter((n) => n !== 'settings' || Array.isArray(data.settings))
+          // Сводка сделок удалённых клиентов (v15, ADR-035): дамп без неё снят, когда сводки не было, — её стираем ниже,
+          // иначе удалённые позже сделки, которые этот дамп вернёт, посчитались бы дважды.
+          .filter((n) => n !== 'deal_totals' || Array.isArray(data.deal_totals))
+        if (!tables.includes('deal_totals')) await tx.prepare('DELETE FROM deal_totals').run()
         // Привязки входа — дети контактов (FK), а дамп их мог не нести: стираем до удаления контактов (id всё равно другие).
         if (!tables.includes('client_identities')) await tx.prepare('DELETE FROM client_identities').run()
         if (!tables.includes('entitlements')) {
@@ -1890,16 +1877,17 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
 
   // ---------- права субъекта ПДн (152-ФЗ) ----------
   // Политика на сайтах обещает исполнить запрос за 10 рабочих дней. Здесь механизм,
-  // который это обещание выполняет: регистрация запроса → дедлайн → обезличивание.
+  // который это обещание выполняет: регистрация запроса → дедлайн → удаление карточки.
   //
-  // Обезличиваем, а не удаляем: сделка со стадией остаётся, чтобы воронка и выручка
-  // за прошлые периоды не поехали задним числом, но опознать человека по базе больше
-  // нельзя. Что именно затирается — в anonymizeContact ниже (ADR-011).
+  // Удаляем, а не обезличиваем (ADR-035, было ADR-011): обезличенная сделка с суммой и
+  // датой оставалась ПДн — по документу об оплате человека можно было найти. Чтобы
+  // итоги за прошлые периоды не поехали, сделки сначала прибавляются к сводке
+  // deal_totals (проект, квартал, стадия). Что удаляется — eraseContact ниже.
   // pending_unverified — дефолтный статус для публичного приёма (source='site-form',
   // см. POST /api/pd-requests ниже): личность отправителя веб-форма не подтверждает,
   // им может быть кто угодно, знающий контакт жертвы. Ручной ввод сотрудником
   // (source='manual') сразу получает 'new' — личность уже подтверждена самим фактом
-  // разговора. PATCH .../anonymize блокирует исполнение, пока статус не переведён
+  // разговора. PATCH {erase:true} блокирует исполнение, пока статус не переведён
   // дальше pending_unverified — это и есть шаг «человек проверил» (ADR-015).
   const PD_STATUSES = ['pending_unverified', 'new', 'done', 'rejected']
   // Как подтверждена личность по запросу с сайта — всегда по контакту ИЗ КАРТОЧКИ:
@@ -1907,96 +1895,179 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
   // запроса, заведённого сотрудником вручную (разговор уже состоялся).
   const PD_VERIFY_METHODS = { call: 'звонок', message: 'сообщение на номер', email: 'ответ с почты' }
 
-  // parentTx — опционально: вызывающий код может уже быть внутри своей транзакции
-  // (PATCH /api/crm/pd-requests ниже — status/contact_id/anonymize мутируются одним
-  // атомарным блоком). Простой withTransaction (server/db-adapter.js) НЕ поддерживает
-  // вложенность через SAVEPOINT (в отличие от better-sqlite3, где db.transaction()
-  // внутри чужой транзакции прозрачно становится SAVEPOINT) — вложенный вызов
-  // withTransaction() взял бы ВТОРОЕ, отдельное соединение из пула, и работал бы вне
-  // атомарности внешней транзакции (а на маленьком пуле мог бы и вовсе исчерпать его).
-  // При наличии parentTx работаем НА НЁМ, не открывая свою транзакцию.
-  async function anonymizeContact(contactId, req, parentTx = null) {
-   const run = async (tx) => {
-    // Чтение — ВНУТРИ транзакции и под блокировкой строки (независимая проверка,
-    // четвёртый раунд). Раньше при прямом вызове (без parentTx) оно шло через пул,
-    // то есть ДО барьера обслуживания: во время восстановления дампа обезличивание
-    // решало по дореcторным данным, а записывало уже по восстановленной строке с тем
-    // же id — необратимо стирая совсем другого человека.
-    // phone/email/messenger читаем ЗАРАНЕЕ, до их обнуления шагом 1 — нужны шагу 5b
-    // ниже, чтобы найти осиротевшие слепки согласия ДО того, как значения исчезнут.
-    const contact = await tx.prepare('SELECT id, phone, email, messenger, project_id, anonymized_at FROM contacts WHERE id = ? FOR UPDATE').get(contactId)
-    if (!contact) return null
-    // Повторный вызов безвреден; номер карточки в журнале стирает и он — для карточек, обезличенных до ADR-034.
-    if (contact.anonymized_at) { await scrubContactAudit(tx, contactId); return contact }
+  // ---------- удаление карточки клиента (ADR-035, задание сайта 2026-12-13) ----------
+  // Право на удаление исполняется удалением, а не обезличиванием: обезличенная карточка со сделками (сумма, даты, заголовок)
+  // оставалась ПДн — по документу об оплате человека можно найти. Сделки перед удалением прибавляются к сводке deal_totals
+  // (проект, квартал, стадия: число и сумма), чтобы итоги «Оплачено»/«Проиграно» на главной не поехали.
 
-    const ts = now()
-    const doAnonymize = async (tx) => {
-      // 0. Номер карточки в журнале действий (ADR-034) — ДО удаления задач, ссылок и фото: по ним находятся записи
-      //    журнала, написанные до появления audit_log.contact_id.
-      await scrubContactAudit(tx, contactId)
-      // 1. Сам контакт: имя-заглушка, все опознающие поля пусты
-      await tx.prepare(`UPDATE contacts SET name = ?, company = '', phone = '', email = '', messenger = '',
-        note = '', anonymized_at = ?, updated_at = ? WHERE id = ?`)
-        .run(`Удалённый контакт #${contactId}`, ts, ts, contactId)
-      // 2. Взаимодействия: текст затираем (там транскрипты переписок), но строки
-      //    оставляем — по ним считается активность на дашборде
-      await tx.prepare("UPDATE interactions SET note = '', updated_at = ? WHERE contact_id = ?").run(ts, contactId)
-      // 3. Сделки: заметки и контакт для счёта (почта/ник/телефон — задание сайта 2026-10-16)
-      //    содержат ПДн, затираем; стадия, сумма и тариф остаются — по ним статистика
-      await tx.prepare("UPDATE deals SET note = '', invoice_channel = '', invoice_contact = '', utm_source = '', utm_medium = '', utm_campaign = '', landing = '', updated_at = ? WHERE contact_id = ?").run(ts, contactId)
-      // 4. Задачи удаляем целиком: во-первых, в заголовке может стоять имя, во-вторых,
-      //    человек потребовал прекратить обработку — напоминание «позвонить ему» этому
-      //    прямо противоречит. Вместе с ними закрываем воронку возврата.
-      await tx.prepare('DELETE FROM tasks WHERE contact_id = ?').run(contactId)
-      await tx.prepare("UPDATE winback_sequences SET status = 'cancelled', finished_at = ? WHERE contact_id = ? AND status = 'active'")
-        .run(ts, contactId)
-      // 5. Слепки согласия: затираем ВСЁ содержимое — requester, version, text,
-      //    accepted_at. Раньше (раунд 20) version/text/accepted_at не трогались —
-      //    рассуждение было «это не про человека, а про то, какой текст политики
-      //    показывали». Независимая проверка (раунд 23) указала: это НЕПРОВЕРЯЕМОЕ
-      //    допущение о содержимом — text/version приходят с публичного эндпоинта КАК
-      //    ПРИСЛАНО, без проверки, что это действительно текст политики, а не что
-      //    угодно ещё (имя, номер, кусок переписки) — как и у остальных свободных
-      //    полей этого приёма (note/task/transcript), которые как раз затираются
-      //    анонимизацией. Оставляем только сам факт «согласие когда-то было» —
-      //    contact_id/deal_id/project_id/created_at (ссылка на уже анонимизированный
-      //    контакт ничего не раскрывает, дата фиксирует момент события).
-      await tx.prepare("UPDATE consents SET requester = '', version = '', text = '', text_truncated = 0, accepted_at = NULL WHERE contact_id = ?").run(contactId)
-      // 5e. Фото заявок (ADR-022): EXIF с координатами — это адрес объекта; строки и объекты в бакете.
-      await queuePhotoDeletion(tx, { contactId }, ts)
-      await tx.prepare('DELETE FROM lead_intake WHERE contact_id = ?').run(contactId)
-      // 5c. Записи тарифа Free приложения NVizor с тем же телефоном — признаки того же
-      //     человека (server/nvizor.js); значения телефона читаны ДО шага 1.
-      await deleteNvizorFreeReportsForPhone(tx, contact.phone)
-      // 5d. Тарифы, выданные проверки и личные ссылки в кабинет — тоже (ADR-019): после
-      //     обезличивания по ним не должно остаться ни зацепки, ни работающей ссылки.
-      await deleteEntitlementsForContact(tx, contactId, [contact.phone, contact.messenger])
-      // 5b. Осиротевшие legacy-восстановлением строки (contact_id обнулён импортом
-      //     дампа без consents — ADR-015, раунд 17/18 — requester НАМЕРЕННО уцелел
-      //     как единственная зацепка). Независимая проверка (раунд 21) поймала: такая
-      //     строка недостижима шагом 5 — у неё contact_id уже NULL, а не contactId —
-      //     и переживала бы анонимизацию НАВСЕГДА, продолжая раскрывать email/телефон
-      //     в базе и в экспорте. orphanedConsentIds (см. выше, у phoneKey) ищет по
-      //     значению идентификатора С НОРМАЛИЗАЦИЕЙ ТЕЛЕФОНА (раунд 25: точное
-      //     сравнение строк пропускало бы совпадение при разных форматах одного
-      //     номера) — значения читаны ДО шага 1, пока не затёрты.
-      const orphanIds = await orphanedConsentIds(tx, contact.project_id, [contact.phone, contact.email, contact.messenger])
-      if (orphanIds.length) {
-        const marks = orphanIds.map(() => '?').join(',')
-        await tx.prepare(`UPDATE consents SET requester = '', version = '', text = '', text_truncated = 0, accepted_at = NULL WHERE id IN (${marks})`).run(...orphanIds)
-      }
-      // Аудит — ВНУТРИ той же транзакции, на том же tx: иначе (пул вместо
-      // конкретного соединения) запись коммитится независимо от исхода анонимизации.
-      // Без номера карточки (ADR-034): что сделано и когда. Чей запрос исполнен — в самом запросе (pd_requests).
-      await audit(req, 'anonymize', 'contacts', null, 'исполнение запроса субъекта ПДн', tx)
-    }
-    await doAnonymize(tx)
-    return await tx.prepare('SELECT id, name, anonymized_at FROM contacts WHERE id = ?').get(contactId)
-   }
-   // Свою транзакцию открываем ТОЛЬКО когда нас не позвали изнутри чужой: адаптер
-   // вложенности не поддерживает (см. преамбулу db-adapter.js).
-   return parentTx ? run(parentTx) : withMutation(run)
+  // Квартал по МСК: '2026-Q4'. Негодная дата — квартал сегодняшнего дня (сделка всё равно учтётся).
+  const mskQuarter = (iso) => {
+    let ms = Date.parse(iso)
+    if (!Number.isFinite(ms)) ms = Date.now()
+    const d = new Date(ms + 3 * 3600e3)
+    return `${d.getUTCFullYear()}-Q${Math.floor(d.getUTCMonth() / 3) + 1}`
   }
+
+  // Сделки — в сводку: сначала суммируем в памяти (по ключу проект+квартал+стадия), потом одна запись на ключ.
+  // Демо-сделки не настоящие — их не считаем.
+  async function addDealsToTotals(tx, deals) {
+    const sums = new Map()
+    for (const d of deals) {
+      if (Number(d.demo)) continue
+      const quarter = mskQuarter(TERMINAL_STAGES.includes(d.stage) && d.closed_at ? d.closed_at : d.created_at)
+      const key = `${d.project_id}|${quarter}|${d.stage}`
+      const row = sums.get(key) || sums.set(key, { project_id: d.project_id, quarter, stage: d.stage, deals: 0, amount: 0 }).get(key)
+      row.deals += 1
+      row.amount += Number(d.amount) || 0
+    }
+    for (const r of sums.values()) {
+      await tx.prepare(`INSERT INTO deal_totals (project_id, quarter, stage, deals, amount) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (project_id, quarter, stage) DO UPDATE SET deals = deal_totals.deals + EXCLUDED.deals, amount = deal_totals.amount + EXCLUDED.amount`)
+        .run(r.project_id, r.quarter, r.stage, r.deals, r.amount)
+    }
+  }
+
+  // Всё, что держится за карточку, КРОМЕ сделок и самой строки контакта: общее для обычного удаления (DELETE, только без
+  // сделок) и eraseContact. Номер карточки в журнале (scrubContactAudit) вызывающий стирает ДО этого — по задачам, ссылкам
+  // и фото находятся записи журнала, написанные до audit_log.contact_id. c — строка контакта с phone/email/messenger,
+  // прочитанная до удаления. Новая таблица со ссылкой на контакт — допиши сюда (и в MERGE_TABLES).
+  async function deleteContactRows(tx, c, ts) {
+    // Задачи, в том числе напоминания воронки возврата, — раньше серий (FK tasks → winback_sequences).
+    await tx.prepare('DELETE FROM tasks WHERE contact_id = ? OR winback_sequence_id IN (SELECT id FROM winback_sequences WHERE contact_id = ?)').run(c.id, c.id)
+    await tx.prepare('DELETE FROM winback_sequences WHERE contact_id = ?').run(c.id)
+    await tx.prepare('DELETE FROM interactions WHERE contact_id = ?').run(c.id)
+    // Фото заявок, файлы этапа, отчёты, письма (ADR-022, ADR-025): строки — сразу, объекты из бакета — очередью.
+    await queuePhotoDeletion(tx, { contactId: c.id }, ts)
+    await tx.prepare('DELETE FROM lead_intake WHERE contact_id = ?').run(c.id)
+    // Записи тарифа Free приложения NVizor с тем же телефоном — признаки того же человека (server/nvizor.js).
+    await deleteNvizorFreeReportsForPhone(tx, c.phone)
+    // Тарифы, выданные проверки, личные ссылки и привязки входа (ADR-019, ADR-029).
+    await deleteEntitlementsForContact(tx, c.id, [c.phone, c.messenger])
+    // Слепки согласия — целиком (их requester — сырой контакт человека), и осиротевшие legacy-восстановлением строки того
+    // же человека (contact_id уже NULL; ADR-015, раунды 21–26: сравнение — с нормализацией телефона, email с «@» не телефон).
+    await tx.prepare('DELETE FROM consents WHERE contact_id = ?').run(c.id)
+    const orphanIds = await orphanedConsentIds(tx, c.project_id, [c.phone, c.email, c.messenger])
+    if (orphanIds.length) await tx.prepare(`DELETE FROM consents WHERE id IN (${orphanIds.map(() => '?').join(',')})`).run(...orphanIds)
+    // Запрос субъекта остаётся подтверждением исполнения, но номер удалённой карточки ему больше не нужен.
+    await tx.prepare('UPDATE pd_requests SET contact_id = NULL, updated_at = ? WHERE contact_id = ?').run(ts, c.id)
+  }
+
+  /**
+   * Удалить карточку клиента со всем, что о нём есть (ADR-035): по требованию субъекта, по сроку хранения (3 года после
+   * последнего обращения) и для карточек, обезличенных до ADR-035. Сделки — в сводку deal_totals, потом удаляются; запись
+   * журнала — без номера карточки. Возвращает null, если карточки нет.
+   *
+   * parentTx — опционально: PATCH запроса ПДн удаляет карточку в своей транзакции вместе со сменой статуса. Вложенных
+   * транзакций адаптер не поддерживает (db-adapter.js) — при parentTx работаем на нём, не открывая свою.
+   * stillDue(tx, contact) — для удаления по сроку: перепроверка ВНУТРИ транзакции, под блокировкой строки (клиент мог
+   * написать снова между отбором и удалением); false — карточку не трогаем.
+   */
+  async function eraseContact(contactId, req, parentTx = null, { detail = 'исполнение запроса субъекта ПДн: удаление', stillDue } = {}) {
+    const run = async (tx) => {
+      // Чтение — внутри транзакции и под блокировкой: во время восстановления дампа иначе решение принималось бы по
+      // старым данным, а удаление шло бы по восстановленной строке с тем же id — по другому человеку.
+      const c = await tx.prepare('SELECT id, phone, email, messenger, project_id FROM contacts WHERE id = ? FOR UPDATE').get(contactId)
+      if (!c) return null
+      if (stillDue && !(await stillDue(tx, c))) return null
+      const ts = now()
+      await scrubContactAudit(tx, c.id)
+      const deals = await tx.prepare('SELECT id, project_id, stage, amount, demo, created_at, closed_at FROM deals WHERE contact_id = ? FOR UPDATE').all(c.id)
+      await addDealsToTotals(tx, deals)
+      if (deals.length) {
+        const ids = deals.map((d) => d.id)
+        const marks = ids.map(() => '?').join(',')
+        // Чужие ссылки на эти сделки (после слияния или ручной правки) — только рвём, как DELETE сделки.
+        await tx.prepare(`DELETE FROM tasks WHERE winback_sequence_id IN (SELECT id FROM winback_sequences WHERE deal_id IN (${marks}))`).run(...ids)
+        await tx.prepare(`UPDATE tasks SET deal_id = NULL WHERE deal_id IN (${marks})`).run(...ids)
+        await tx.prepare(`UPDATE interactions SET deal_id = NULL WHERE deal_id IN (${marks})`).run(...ids)
+        await tx.prepare(`UPDATE consents SET deal_id = NULL WHERE deal_id IN (${marks})`).run(...ids)
+        await tx.prepare(`DELETE FROM winback_sequences WHERE deal_id IN (${marks})`).run(...ids)
+        for (const id of ids) await queuePhotoDeletion(tx, { dealId: id }, ts)
+        await tx.prepare(`DELETE FROM lead_intake WHERE deal_id IN (${marks})`).run(...ids)
+      }
+      await deleteContactRows(tx, c, ts)
+      await tx.prepare('DELETE FROM deals WHERE contact_id = ?').run(c.id)
+      await tx.prepare('DELETE FROM contacts WHERE id = ?').run(c.id)
+      // Без номера карточки (ADR-034): что сделано и когда. Чей запрос исполнен — в самом запросе (pd_requests).
+      await audit(req, 'delete', 'contacts', null, `${detail}; сделок в сводку: ${deals.filter((d) => !Number(d.demo)).length}`, tx)
+      return { id: c.id, deals: deals.length }
+    }
+    return parentTx ? run(parentTx) : withMutation(run)
+  }
+
+  // Системные удаления (по сроку хранения, остатки обезличивания) — от имени «system», как ночная уборка ссылок.
+  const SYSTEM_REQ = { user: { id: null, email: 'system' } }
+
+  // Последнее обращение клиента — самая поздняя из дат: создание карточки, взаимодействие, создание или закрытие сделки,
+  // конец тарифа, вход и открытие кабинета, загрузка файла этапа. Даты сравниваются по первым 10 символам ('YYYY-MM-DD').
+  // Карточку с доступом в кабинет (clientAccessFor: действующий тариф или живая ссылка) по сроку не удаляем.
+  const RETENTION_YEARS = 3
+  async function lastActivity(q, contactIds) {
+    const res = new Map(contactIds.map((id) => [id, { last: '' }]))
+    if (!contactIds.length) return res
+    const marks = contactIds.map(() => '?').join(',')
+    const bump = (id, v) => { const r = res.get(Number(id)); const d = String(v || '').slice(0, 10); if (r && d > r.last) r.last = d }
+    for (const r of await q.prepare(`SELECT id, created_at FROM contacts WHERE id IN (${marks})`).all(...contactIds)) bump(r.id, r.created_at)
+    for (const r of await q.prepare(`SELECT contact_id, MAX(happened_at) v FROM interactions WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) bump(r.contact_id, r.v)
+    for (const r of await q.prepare(`SELECT contact_id, MAX(created_at) a, MAX(closed_at) b FROM deals WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) { bump(r.contact_id, r.a); bump(r.contact_id, r.b) }
+    for (const r of await q.prepare(`SELECT contact_id, MAX(expires_on) v FROM entitlements WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) bump(r.contact_id, r.v)
+    for (const r of await q.prepare(`SELECT contact_id, MAX(last_login_at) v FROM client_identities WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) bump(r.contact_id, r.v)
+    for (const r of await q.prepare(`SELECT contact_id, MAX(last_used_at) a, MAX(created_at) b FROM client_links WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) { bump(r.contact_id, r.a); bump(r.contact_id, r.b) }
+    for (const r of await q.prepare(`SELECT contact_id, MAX(created_at) v FROM upload_files WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) bump(r.contact_id, r.v)
+    return res
+  }
+  // Срок вышел: последнее обращение раньше порога и доступа в кабинет нет. Тот же вопрос — и при отборе, и под блокировкой.
+  const retentionDue = async (q, id, cutoff, today) => {
+    const a = (await lastActivity(q, [id])).get(id)
+    return Boolean(a) && a.last < cutoff && !(await clientAccessFor(q, id, today)).ok
+  }
+  const retentionCutoff = (today) => `${Number(today.slice(0, 4)) - RETENTION_YEARS}${today.slice(4, 10)}`
+
+  /**
+   * Ночная уборка ПДн (ADR-035): 1) карточки, обезличенные до ADR-035 (и вернувшиеся из старого дампа), — удаляются;
+   * 2) карточки без обращений дольше 3 лет и без действующего доступа — удаляются (политика, раздел 5). Каждая — своей
+   * транзакцией, с перепроверкой под блокировкой. Возвращает число удалённых; в лог — только числа.
+   */
+  async function runRetentionSweep({ today = mskToday() } = {}) {
+    let anonymized = 0
+    let expired = 0
+    let failed = 0
+    // Сбой на одной карточке не останавливает остальные: иначе каждую ночь уборка спотыкалась бы о ту же строку.
+    // В лог — только код ошибки (текст ошибки Postgres может нести номер карточки, ADR-034).
+    const tryErase = async (...args) => {
+      try { return await eraseContact(...args) } catch (err) {
+        failed++
+        app.log?.error?.({ code: err.code }, 'retention erase failed')
+        return null
+      }
+    }
+    for (const { id } of await db.prepare('SELECT id FROM contacts WHERE anonymized_at IS NOT NULL ORDER BY id').all()) {
+      const r = await tryErase(id, SYSTEM_REQ, null, {
+        detail: 'удаление карточки, обезличенной раньше (до перехода на удаление)',
+        stillDue: async (tx) => Boolean((await tx.prepare('SELECT anonymized_at FROM contacts WHERE id = ?').get(id))?.anonymized_at),
+      })
+      if (r) anonymized++
+    }
+    const cutoff = retentionCutoff(today)
+    // Кандидаты — по дате создания карточки (раньше порога), остальное — lastActivity порциями.
+    const candidates = (await db.prepare('SELECT id FROM contacts WHERE created_at < ? ORDER BY id').all(cutoff)).map((r) => Number(r.id))
+    for (let i = 0; i < candidates.length; i += 200) {
+      const part = candidates.slice(i, i + 200)
+      const acts = await lastActivity(db, part)
+      for (const id of part) {
+        const a = acts.get(id)
+        if (!a || a.last >= cutoff || (await clientAccessFor(db, id, today)).ok) continue
+        const r = await tryErase(id, SYSTEM_REQ, null, {
+          detail: `удаление по сроку хранения: ${RETENTION_YEARS} года после последнего обращения`,
+          stillDue: (tx) => retentionDue(tx, id, cutoff, today),
+        })
+        if (r) expired++
+      }
+    }
+    if (anonymized || expired || failed) app.log?.info?.({ anonymized, expired, failed }, 'retention sweep')
+    return { anonymized, expired, failed }
+  }
+  app.decorate('runRetentionSweep', runRetentionSweep)
 
   app.get('/api/crm/pd-requests', async (req) => {
     const status = trim(req.query?.status, 20)
@@ -2027,7 +2098,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // ПОД БАРЬЕРОМ и одной транзакцией — последний путь, который этого не делал
     // (найден red team), и худший из возможных: строка рождается СРАЗУ подтверждённой
     // (`verified_at` в том же INSERT), потому что ручной ввод сотрудником уже означает
-    // состоявшийся разговор. Значит одного последующего `PATCH {anonymize:true}`
+    // состоявшийся разговор. Значит одного последующего `PATCH {erase:true}`
     // достаточно, чтобы необратимо стереть того, кто носит этот id. Читая контакт через
     // пул, обработчик определял «кого именно» ДО барьера, а записывал после: во время
     // восстановления дампа запрос привязался бы к человеку, которого под этим номером
@@ -2037,7 +2108,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       let projectId = fallbackProject
       if (contactId !== null) {
         // FOR UPDATE: контакт не должен уехать в другой проект (или исчезнуть) между
-        // этой проверкой и записью — тот же приём, что в PATCH .../anonymize.
+        // этой проверкой и записью — тот же приём, что в PATCH {erase:true}.
         const owner = await tx.prepare('SELECT project_id FROM contacts WHERE id = ? FOR UPDATE').get(contactId)
         if (!owner) { badReference = true; return null }
         projectId = owner.project_id
@@ -2064,11 +2135,14 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // держать под блокировкой то, что можно отвергнуть сразу, незачем.
     //
     // Обезличивание — необратимо и по чувствительности сравнимо с прямым
-    // POST /api/crm/contacts/:id/anonymize, у которого уже есть admin_only.
+    // POST /api/crm/contacts/:id/erase, у которого уже есть admin_only.
     // У ЭТОГО пути такой проверки не было вообще — независимая проверка нашла
     // прямой обход: участник (не admin) мог сам подтвердить личность запроса и
     // тем же PATCH обезличить контакт.
-    if (b.anonymize === true && req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
+    // Обезличивания больше нет (ADR-035): старая вкладка с кнопкой «Обезличить» не должна ни закрыть запрос без
+    // исполнения, ни удалить карточку под чужим текстом подтверждения («сделка останется»). Отказ — перезагрузить страницу.
+    if (b.anonymize !== undefined) return reply.code(400).send({ error: 'anonymize_removed' })
+    if (b.erase === true && req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
     if (b.status !== undefined && !PD_STATUSES.includes(b.status)) return reply.code(400).send({ error: 'bad_input' })
 
     // Отказ валидации ВНУТРИ транзакции — исключением, а не return: так транзакция
@@ -2080,7 +2154,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       throw err
     }
 
-    let anonymized = null
+    let erased = null
     try {
     await withMutation(async (tx) => {
     // Строка читается ВНУТРИ транзакции и БЛОКИРУЕТСЯ (FOR UPDATE) — вся валидация
@@ -2093,14 +2167,14 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // У второго invalidatesVerification = false, ведь в его снимке верификации ещё
     // нет и аннулировать нечего. Он коммитит привязку к B, затем первый коммитит
     // verified_at. Итог: запрос привязан к B и помечен подтверждённым, хотя
-    // подтверждали A — и следующий {anonymize:true} необратимо стирает НЕ ТОГО
+    // подтверждали A — и следующий {erase:true} необратимо стирает НЕ ТОГО
     // человека, пройдя все три гейта законно.
     const row = await tx.prepare('SELECT * FROM pd_requests WHERE id = ? FOR UPDATE').get(id)
     if (!row) fail(404, { error: 'not_found' })
 
     // Сначала ВСЯ валидация, ни одной записи в БД — только потом мутации той же
-    // транзакцией (обход, который на этом настоял: {status:'new', anonymize:true}
-    // одним PATCH иначе успевал записать status ДО того, как anonymize его проверит).
+    // транзакцией (обход, который на этом настоял: {status:'new', erase:true}
+    // одним PATCH иначе успевал записать status ДО того, как erase его проверит).
     let contactId = row.contact_id
     let contactChanged = false
     if (b.contact_id !== undefined) {
@@ -2116,12 +2190,12 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       }
       contactChanged = contactId !== row.contact_id
     }
-    // done/anonymize сверяются с `row.verified_at` — фактом, который НЕЛЬЗЯ обнулить
+    // done/erase сверяются с `row.verified_at` — фактом, который НЕЛЬЗЯ обнулить
     // никаким последующим PATCH статуса, а не с текущим `status`. Независимая
     // проверка нашла обход прежней версии (гейт «status ≠ pending_unverified»):
     // 'rejected' достижим БЕЗ верификации (отказ ничего не раскрывает, поэтому
     // разрешён), но сам по себе снимает pending_unverified — PATCH1 {status:
-    // 'rejected'}, PATCH2 {anonymize:true} проходил ЛОЖНО. verified_at выставляется
+    // 'rejected'}, PATCH2 {erase:true} проходил ЛОЖНО. verified_at выставляется
     // РОВНО один раз — при явном переходе pending_unverified → new (см. ниже).
     //
     // НО verified_at подтверждает личность ПРО КОНКРЕТНЫЙ contact_id, а не вообще:
@@ -2151,7 +2225,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // публичная форма не подтверждает личность отправителя — им может быть кто
     // угодно, знающий контакт жертвы (ADR-015, сценарий атаки в ТЗ сайта: чужой
     // email/телефон + kind=delete по умолчанию).
-    if (b.anonymize === true) {
+    if (b.erase === true) {
       if (contactChanged || !row.verified_at) fail(400, { error: 'not_verified' })
       if (!contactId) fail(400, { error: 'no_contact' })
       if (!['delete', 'stop'].includes(row.kind)) fail(400, { error: 'kind_not_erasable' })
@@ -2168,7 +2242,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // ЧУЖОГО бизнеса — ровно то, ради предотвращения чего эта граница и заведена.
     // FOR UPDATE держит контакт до конца транзакции: перенести его «прямо сейчас»,
     // между проверкой и стиранием, тоже не выйдет.
-    if ((b.anonymize === true || verifying) && contactId) {
+    if ((b.erase === true || verifying) && contactId) {
       const target = await tx.prepare('SELECT project_id FROM contacts WHERE id = ? FOR UPDATE').get(contactId)
       if (!target || target.project_id !== row.project_id) fail(400, { error: 'bad_reference' })
     }
@@ -2191,10 +2265,14 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         if (verifying) await tx.prepare('UPDATE pd_requests SET verified_at = ?, verified_by = ?, verified_method = ? WHERE id = ?').run(ts, req.user.id, b.verify_method, id)
         await audit(req, 'update', 'pd_requests', id, verifying ? `статус: ${b.status} · личность подтверждена: ${PD_VERIFY_METHODS[b.verify_method]}` : `статус: ${b.status}`, tx)
       }
-      // anonymizeContact получает tx (parentTx) — обезличивание и остальные мутации
+      // eraseContact получает tx (parentTx) — удаление карточки и остальные мутации
       // этого PATCH обязаны быть одной атомарной операцией (см. комментарий выше о
-      // {status:'new', anonymize:true} одним запросом).
-      if (b.anonymize === true) anonymized = await anonymizeContact(contactId, req, tx)
+      // {status:'new', erase:true} одним запросом). Запрос остаётся подтверждением
+      // исполнения: contact_id обнуляет само удаление, здесь — отметка, когда удалено.
+      if (b.erase === true) {
+        erased = await eraseContact(contactId, req, tx)
+        if (erased) await tx.prepare('UPDATE pd_requests SET erased_at = ?, updated_at = ? WHERE id = ?').run(ts, ts, id)
+      }
     })
     } catch (err) {
       // Отказ валидации (fail выше) — штатный ответ, транзакция уже откачена.
@@ -2202,18 +2280,18 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       if (err.pdFail) return reply.code(err.pdFail.code).send(err.pdFail.body)
       throw err
     }
-    return { ok: true, anonymized }
+    return { ok: true, erased: Boolean(erased) }
   })
 
-  // Обезличивание прямо из карточки контакта — без регистрации запроса это делать
-  // нельзя: нужен след, по которому видно основание. Поэтому только admin.
-  app.post('/api/crm/contacts/:id/anonymize', async (req, reply) => {
+  // Удаление по требованию прямо из карточки (ADR-035; было «Обезличить»): удаляет и карточку со сделками — сделки уходят
+  // в сводку. Основание (запрос субъекта) регистрируется на /crm/privacy, поэтому здесь — только admin.
+  app.post('/api/crm/contacts/:id/erase', async (req, reply) => {
     if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
     const id = Number(req.params.id)
     if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_input' })
-    const result = await anonymizeContact(id, req)
+    const result = await eraseContact(id, req)
     if (!result) return reply.code(404).send({ error: 'not_found' })
-    return { ok: true, contact: result }
+    return { ok: true, deals: result.deals }
   })
 
   // ---------- слияние дублей контактов ----------
@@ -2406,7 +2484,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
    * ADR-015, раунд 17/18), принадлежащих человеку с любым из переданных
    * идентификаторов. ТЕМ ЖЕ способом сравнения, что и дедуп при приёме
    * (findExistingContact выше) — независимая проверка (раунд 25) поймала, что
-   * anonymizeContact/DELETE-контакта раньше сравнивали requester ТОЧНОЙ строкой
+   * eraseContact/DELETE-контакта раньше сравнивали requester ТОЧНОЙ строкой
    * (lower(requester) = lower(?)), а дедуп нормализует телефон через phoneKey —
    * «+7 921…» и «89215551488» для дедупа один номер, а для точного сравнения
    * строк — разные. Расхождение в форматах между тем, как телефон попал в
@@ -2426,7 +2504,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
   const phoneKeyIfPlausible = (s) => (s && !String(s).includes('@') ? phoneKey(s) : '')
 
   // queryable — db (по умолчанию, вне транзакции) или tx, когда вызывается из уже
-  // открытой транзакции (DELETE /api/crm/contacts/:id, anonymizeContact) — искать и
+  // открытой транзакции (DELETE /api/crm/contacts/:id, eraseContact) — искать и
   // потом удалять/обновлять кандидатов нужно на ОДНОМ соединении, иначе строка,
   // только что вставленная/изменённая в той же транзакции, может быть не видна
   // отдельному соединению до коммита.
@@ -2884,7 +2962,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       .filter(Boolean).join('\n')
     // status = 'pending_unverified': публичная форма не подтверждает личность
     // отправителя — им может быть кто угодно, знающий контакт жертвы (см. ADR-015).
-    // PATCH .../anonymize ниже блокирует исполнение, пока сотрудник не подтвердит
+    // PATCH {erase:true} ниже блокирует исполнение, пока сотрудник не подтвердит
     // личность по каналу из карточки контакта в CRM и не переведёт статус дальше.
     //
     // Ключ застолблён ДО этой транзакции (claim-first, см. /api/leads выше), а

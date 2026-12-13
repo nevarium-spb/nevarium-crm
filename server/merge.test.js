@@ -55,6 +55,9 @@ afterEach(async () => {
 const one = (sql, ...a) => app.db.prepare(sql).get(...a)
 const all = (sql, ...a) => app.db.prepare(sql).all(...a)
 const count = async (sql, ...a) => Number((await one(sql, ...a)).c)
+/** Карточка, обезличенная до ADR-035 (теперь такие только остаются до ночной уборки или приходят из старого дампа). */
+const legacyAnonymize = (id) => app.db.prepare("UPDATE contacts SET name = ?, phone = '', email = '', messenger = '', anonymized_at = ? WHERE id = ?")
+  .run(`Удалённый контакт #${id}`, now(), id)
 const crm = (method, url, payload, ck = cookie) => app.inject({ method, url, payload, headers: { cookie: ck } })
 
 async function contact({ project, ...fields } = {}) {
@@ -72,7 +75,7 @@ describe('кандидаты в дубли', () => {
     await contact({ name: 'Чужой', phone: '+7 900 999-99-99' })
     const otherProject = await contact({ name: 'Другой проект', phone: '+79001112233', project: 'nevarium-vizor' })
     const gone = await contact({ name: 'Обезличенный', phone: '+79001112233' })
-    await crm('POST', `/api/crm/contacts/${gone.id}/anonymize`)
+    await legacyAnonymize(gone.id)
 
     const res = await crm('GET', `/api/crm/contacts/${me.id}/duplicates`)
     expect(res.statusCode, res.body).toBe(200)
@@ -88,7 +91,7 @@ describe('кандидаты в дубли', () => {
     const staff = await login('staff@example.ru')
     expect((await crm('GET', `/api/crm/contacts/${me.id}/duplicates`, undefined, staff)).statusCode).toBe(403)
     expect((await crm('GET', '/api/crm/contacts/999999/duplicates')).statusCode).toBe(404)
-    await crm('POST', `/api/crm/contacts/${me.id}/anonymize`)
+    await legacyAnonymize(me.id)
     expect((await crm('GET', `/api/crm/contacts/${me.id}/duplicates`)).json().items).toEqual([])
   })
 })
@@ -155,7 +158,7 @@ describe('слияние', () => {
     const b = await contact({ name: 'Б', phone: '+79005556677' })
     const other = await contact({ name: 'В', phone: '+79001112233', project: 'nevarium-vizor' })
     const gone = await contact({ name: 'Г' })
-    await crm('POST', `/api/crm/contacts/${gone.id}/anonymize`)
+    await legacyAnonymize(gone.id)
     const before = await count('SELECT COUNT(*) c FROM contacts')
 
     const call = (id, from, ck) => crm('POST', `/api/crm/contacts/${id}/merge`, { from_id: from }, ck)
@@ -172,14 +175,14 @@ describe('слияние', () => {
     expect(await count("SELECT COUNT(*) c FROM audit_log WHERE action = 'merge'")).toBe(0)
   })
 
-  it('после слияния обезличивание основной карточки чистит и то, что приехало с присоединённой', async () => {
+  it('после слияния удаление по требованию основной карточки уносит и то, что приехало с присоединённой', async () => {
     const keep = await contact({ name: 'Иван', phone: '+79001112233' })
     const drop = await contact({ name: 'Иван', phone: '89001112233', email: 'ivan@example.ru' })
     await crm('POST', '/api/crm/deals', { contact_id: drop.id, title: 'Ремонт', note: 'секретная заметка' })
     await crm('POST', `/api/crm/contacts/${keep.id}/merge`, { from_id: drop.id })
-    await crm('POST', `/api/crm/contacts/${keep.id}/anonymize`)
-    const c = await one('SELECT * FROM contacts WHERE id = ?', keep.id)
-    expect(c).toMatchObject({ phone: '', email: '' })
-    expect((await all('SELECT note FROM deals WHERE contact_id = ?', keep.id)).every((d) => d.note === '')).toBe(true)
+    expect((await crm('POST', `/api/crm/contacts/${keep.id}/erase`)).statusCode).toBe(200)
+    expect(await count('SELECT COUNT(*) c FROM contacts')).toBe(0)
+    expect(await count('SELECT COUNT(*) c FROM deals')).toBe(0)
+    expect(await count("SELECT COUNT(*) c FROM deals WHERE note = 'секретная заметка'")).toBe(0)
   })
 })

@@ -370,14 +370,14 @@ describe('отвязка', () => {
 })
 
 describe('152-ФЗ: идентификатор аккаунта — ПДн', () => {
-  it('удаление контакта и обезличивание стирают привязку и незавершённые входы', async () => {
+  it('удаление контакта и удаление по требованию стирают привязку и незавершённые входы', async () => {
     const a = await vizorClient('Первый', PHONE)
     const ta = await linkKey(PHONE)
     await link(ta)
     const b = await vizorClient('Второй', PHONE2)
     await link(await linkKey(PHONE2), ACCOUNT_B)
     await post('/api/client/auth/yandex/start', { intent: 'link', consent: CONSENT, token: ta })
-    expect((await crm('POST', `/api/crm/contacts/${a}/anonymize`)).statusCode).toBe(200)
+    expect((await crm('POST', `/api/crm/contacts/${a}/erase`)).statusCode).toBe(200)
     expect(await app.db.prepare('SELECT contact_id FROM client_identities').all()).toEqual([{ contact_id: b }])
     expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM oauth_states WHERE contact_id = ?').get(a)).c)).toBe(0)
     // контакт с открытой сделкой удалить нельзя (правило CRM) — сначала сделка
@@ -501,14 +501,14 @@ describe('согласие на привязку (задание сайта 2026
     expect(log).not.toContain(ACCOUNT_A)
   })
 
-  it('удаление контакта удаляет слепок, обезличивание стирает его содержимое', async () => {
+  it('удаление контакта и удаление по требованию удаляют слепок согласия на привязку', async () => {
     const a = await vizorClient('Первый', PHONE)
     await link(await linkKey(PHONE), ACCOUNT_A)
     const b = await vizorClient('Второй', PHONE2)
     await link(await linkKey(PHONE2), ACCOUNT_B)
-    await crm('POST', `/api/crm/contacts/${a}/anonymize`)
-    const anon = (await consents()).find((c) => c.contact_id === a)
-    expect([anon.version, anon.text, anon.accepted_at]).toEqual(['', '', null])
+    expect((await crm('POST', `/api/crm/contacts/${a}/erase`)).statusCode).toBe(200)
+    expect((await consents()).some((c) => c.contact_id === a)).toBe(false)
+    expect((await consents()).some((c) => c.contact_id === b)).toBe(true)
     for (const d of await app.db.prepare('SELECT id FROM deals WHERE contact_id = ?').all(b)) await crm('DELETE', `/api/crm/deals/${d.id}`)
     expect((await crm('DELETE', `/api/crm/contacts/${b}`)).statusCode).toBe(200)
     expect((await consents()).some((c) => c.contact_id === b)).toBe(false)
@@ -611,13 +611,13 @@ describe('слияние дублей', () => {
   })
 })
 
-describe('дамп (v14)', () => {
+describe('дамп (v15)', () => {
   it('экспорт → импорт сохраняет привязки; незавершённые входы стираются', async () => {
     const id = await vizorClient()
     await link(await linkKey())
     await post('/api/client/auth/yandex/start', { intent: 'login' })
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(14)
+    expect(dump.version).toBe(15)
     expect(dump.client_identities).toHaveLength(1)
     expect(dump).not.toHaveProperty('oauth_states')
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)

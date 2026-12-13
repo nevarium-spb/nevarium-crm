@@ -72,22 +72,21 @@ export default function ContactCard({ user }) {
     }
   }
 
-  // Обезличивание по требованию клиента (152-ФЗ). Необратимо, поэтому подтверждение
-  // прямо перечисляет, что исчезнет, а что останется — владелец не программист.
-  const anonymize = async () => {
+  // Удаление по требованию клиента (152-ФЗ, ADR-035; раньше было обезличивание). Необратимо, поэтому
+  // подтверждение прямо перечисляет, что исчезнет, а что останется — владелец не программист.
+  const erase = async () => {
     if (!window.confirm(
-      `Обезличить контакт «${contact.name}»?\n\n`
-      + 'Будут стёрты: имя, компания, телефон, почта, мессенджер, контакт для счёта, заметки, тексты действий и переписка с чатом.\n'
-      + 'Останутся: сделки со стадиями, суммами и тарифом (для статистики), даты действий.\n'
-      + 'Задачи по этому контакту будут удалены, напоминания воронки возврата отменены.\n\n'
+      `Удалить все данные клиента «${contact.name}» по его требованию?\n\n`
+      + 'Будут удалены: карточка, сделки, действия и переписка, задачи, согласия, фото и файлы, тарифы и ссылки в кабинет.\n'
+      + 'Останутся: суммы сделок в итогах главной (проект, квартал, стадия — без имени и номеров) и запись в журнале без номера карточки.\n\n'
       + 'Отменить это будет НЕЛЬЗЯ.'
     )) return
     try {
-      await api(`/crm/contacts/${contact.id}/anonymize`, { method: 'POST' })
-      toast('Контакт обезличен')
-      load()
+      await api(`/crm/contacts/${contact.id}/erase`, { method: 'POST' })
+      toast('Данные клиента удалены')
+      navigate('/crm/contacts')
     } catch (err) {
-      if (err.data?.error === 'admin_only') toast('Обезличивать может только администратор', 'error')
+      if (err.data?.error === 'admin_only') toast('Удалять по требованию может только администратор', 'error')
       else apiErrorToast(err)
     }
   }
@@ -106,7 +105,7 @@ export default function ContactCard({ user }) {
           <div className="crm-sub">
             {[contact.company, contact.phone, contact.email, contact.messenger].filter(Boolean).join(' · ') || 'нет данных'}
             {contact.suspicious ? ' · ⚠ подозрительный' : ''}{contact.archived ? ' · в архиве' : ''}
-            {contact.anonymized_at ? ' · 🔒 обезличен по запросу клиента' : ''}
+            {contact.anonymized_at ? ' · 🔒 обезличен ранее — будет удалён ночной уборкой' : ''}
             {Number(contact.email_opt_out) ? ' · ✉ не писать на почту' : ''}
           </div>
         </div>
@@ -121,9 +120,9 @@ export default function ContactCard({ user }) {
               Объединить…{dupCount > 0 ? ` (${dupCount})` : ''}
             </button>
           )}
-          {isAdmin && !contact.anonymized_at && (
-            <button className="btn danger" onClick={anonymize} title="Исполнить требование клиента об удалении данных (152-ФЗ)">
-              Обезличить
+          {isAdmin && (
+            <button className="btn danger" onClick={erase} title="Исполнить требование клиента об удалении данных (152-ФЗ): карточка и сделки удаляются, суммы остаются в итогах">
+              Удалить по требованию
             </button>
           )}
           {deals.length === 0 && <button className="btn danger" onClick={remove}>Удалить</button>}

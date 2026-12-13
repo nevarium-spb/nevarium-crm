@@ -176,6 +176,11 @@ export default function Dashboard() {
           {data.counts.deals > 0 && (
             <div className="funnel-terminal">
               {data.terminal.map((t) => <span key={t.stage}>{t.stage}: {t.n} · {fmtMoney(t.sum || 0)}</span>)}
+              {data.counts.erasedDeals > 0 && (
+                <span className="row-meta funnel-terminal-note" title="Карточки удалены по требованию клиента или по сроку хранения; их сделки остались только в итогах">
+                  включая {data.counts.erasedDeals} сд. удалённых клиентов
+                </span>
+              )}
             </div>
           )}
         </section>

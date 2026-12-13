@@ -502,10 +502,10 @@ describe('152-ФЗ, дамп, напоминания', () => {
     .map(async (t) => [t, Number((await app.db.prepare(`SELECT COUNT(*) c FROM ${t}`).get()).c)])))
   const mutation = (fn) => withTransaction(app.db.pool, async (tx) => { await maintenanceBarrier(tx); return fn(tx) })
 
-  it('обезличивание контакта удаляет тарифы, проверки и ссылки', async () => {
+  it('удаление по требованию удаляет тарифы, проверки и ссылки (ADR-035)', async () => {
     const id = await seeded()
     expect(await counts()).toEqual({ entitlements: 1, entitlement_checks: 1, client_links: 1 })
-    expect((await crm('POST', `/api/crm/contacts/${id}/anonymize`)).statusCode).toBe(200)
+    expect((await crm('POST', `/api/crm/contacts/${id}/erase`)).statusCode).toBe(200)
     expect(await counts()).toEqual({ entitlements: 0, entitlement_checks: 0, client_links: 0 })
   })
 
@@ -520,7 +520,7 @@ describe('152-ФЗ, дамп, напоминания', () => {
   it('экспорт → импорт сохраняет тарифы; старый дамп без них их чистит и не падает на FK', async () => {
     await seeded()
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(14)
+    expect(dump.version).toBe(15)
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)
     expect(await counts()).toEqual({ entitlements: 1, entitlement_checks: 1, client_links: 1 })
     const old = { ...dump, version: 5 }

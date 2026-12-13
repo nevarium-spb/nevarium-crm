@@ -66,6 +66,10 @@ async function dropPool(pool) {
 }
 
 let app, cookie, pool
+/** Карточка, обезличенная до ADR-035: теперь такие живут только до ночной уборки или приходят из старого дампа. */
+const legacyAnonymize = (id) => app.db.prepare("UPDATE contacts SET name = ?, company = '', phone = '', email = '', messenger = '', note = '', anonymized_at = ? WHERE id = ?")
+  .run(`Удалённый контакт #${id}`, new Date().toISOString(), id)
+const erase = (id) => app.inject({ method: 'POST', url: `/api/crm/contacts/${id}/erase`, headers: { cookie } })
 
 async function login(email = 'a@a.ru', password = 'password123') {
   const res = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email, password } })
@@ -982,11 +986,19 @@ describe('приём лидов', () => {
       expect(await count('contacts')).toBe(2)
     })
 
-    it('обезличенный контакт не подхватывается — новое обращение это новое согласие', async () => {
+    it('обезличенный до ADR-035 контакт не подхватывается — новое обращение это новое согласие', async () => {
       await lead({ name: 'Марина', contact: 'm@x.ru' })
-      await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
+      await legacyAnonymize(1)
       await lead({ name: 'Марина', contact: 'm@x.ru' })
       expect(await count('contacts')).toBe(2)
+    })
+
+    it('после удаления по требованию новое обращение заводит новую карточку', async () => {
+      await lead({ name: 'Марина', contact: 'm@x.ru' })
+      expect((await erase(1)).statusCode).toBe(200)
+      await lead({ name: 'Марина', contact: 'm@x.ru' })
+      expect(await count('contacts')).toBe(1)
+      expect((await app.db.prepare('SELECT id FROM contacts').get()).id).not.toBe(1)
     })
 
     it('если все сделки закрыты — заводится новая, а не переиспользуется', async () => {
@@ -1091,9 +1103,9 @@ describe('приём лидов', () => {
       expect(row.requester).toBe('m@x.ru')
     })
 
-    it('осиротевшее legacy-восстановлением согласие всё равно затирается при обезличивании ТОГО ЖЕ человека (раунд 21)', async () => {
+    it('осиротевшее legacy-восстановлением согласие удаляется при удалении по требованию ТОГО ЖЕ человека (раунд 21, ADR-035)', async () => {
       // Независимая проверка нашла: consents.requester переживает разрыв (раунд 17),
-      // но anonymizeContact() матчит только по contact_id (раунд 20) — осиротевшая
+      // но тогдашний anonymizeContact() матчил только по contact_id (раунд 20) — осиротевшая
       // (contact_id=NULL) строка недостижима ЭТИМ путём и переживала бы обезличивание
       // навсегда. Сценарий: заявка → «промежуточный» дамп без consents → импорт рвёт
       // привязку → тот же человек (контакт восстановлен из дампа под тем же id и
@@ -1104,14 +1116,10 @@ describe('приём лидов', () => {
       await app.inject({ method: 'POST', url: '/api/crm/import', payload: dump, headers: { cookie } })
       expect(await app.db.prepare('SELECT contact_id, requester FROM consents WHERE id = 1').get()).toMatchObject({ contact_id: null, requester: 'm@x.ru' })
 
-      const res = await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
+      const res = await erase(1)
       expect(res.statusCode).toBe(200)
-      // requester И содержимое затёрты (раунд 23: version/text — attacker-controlled
-      // свободный текст с публичного эндпоинта, то же обоснование, что и у requester)
-      const row = await app.db.prepare('SELECT requester, version, text, text_truncated, accepted_at FROM consents WHERE id = 1').get()
-      expect(row).toMatchObject({ requester: '', version: '', text: '', text_truncated: 0, accepted_at: null })
-      // сама строка жива — факт «согласие когда-то было» не потерян
-      expect((await app.db.prepare('SELECT COUNT(*) c FROM consents').get()).c).toBe(1)
+      // Строка удалена целиком (ADR-035): requester, version и text — сырой текст с публичного приёма (раунд 23).
+      expect((await app.db.prepare('SELECT COUNT(*) c FROM consents').get()).c).toBe(0)
     })
 
     it('осиротевшее согласие с ДРУГИМ форматом телефона тоже находится и затирается (раунд 25)', async () => {
@@ -1131,9 +1139,8 @@ describe('приём лидов', () => {
       await app.inject({ method: 'POST', url: '/api/crm/import', payload: dump, headers: { cookie } })
       expect((await app.db.prepare('SELECT COUNT(*) c FROM consents WHERE contact_id IS NULL').get()).c).toBe(2)
 
-      await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
-      const rows = await app.db.prepare('SELECT requester FROM consents').all()
-      expect(rows.every((r) => r.requester === '')).toBe(true)
+      await erase(1)
+      expect((await app.db.prepare('SELECT COUNT(*) c FROM consents').get()).c).toBe(0)
     })
 
     it('email с цифрами не путается с чужим телефоном при поиске осиротевших согласий (раунд 26)', async () => {
@@ -1152,15 +1159,15 @@ describe('приём лидов', () => {
       await app.inject({ method: 'POST', url: '/api/crm/import', payload: dump, headers: { cookie } })
       expect((await app.db.prepare('SELECT COUNT(*) c FROM consents WHERE contact_id IS NULL').get()).c).toBe(2)
 
-      // обезличиваем контакт с email — согласие ЧУЖОГО телефона не должно пострадать
-      await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
+      // удаляем контакт с email — согласие ЧУЖОГО телефона не должно пострадать
+      await erase(1)
       const untouched = await app.db.prepare("SELECT requester, text FROM consents WHERE text = 'согласие другого'").get()
       expect(untouched).toMatchObject({ requester: '+7 123 456-78-90', text: 'согласие другого' })
     })
 
     it('обычное удаление контакта (не анонимизация) тоже чистит его согласие (раунд 22)', async () => {
       // Независимая проверка нашла: DELETE /api/crm/contacts/:id — отдельный от
-      // anonymizeContact путь («эту карточку не стоило заводить», спам/ошибка, не
+      // eraseContact путь («эту карточку не стоило заводить», спам/ошибка, не
       // исполнение права на забвение) — каскадно удаляет tasks/interactions, но не
       // трогал consents. Контакт исчезает, а requester (сырой email/телефон) остаётся
       // в базе и в экспорте без единой связанной карточки — то, ради чего сотрудник
@@ -1174,7 +1181,7 @@ describe('приём лидов', () => {
     })
 
     it('удаление контакта чистит и осиротевшие legacy-восстановлением согласия того же человека (раунд 23)', async () => {
-      // Тот же класс пропуска, что раунд 21 нашёл в anonymizeContact — только для
+      // Тот же класс пропуска, что раунд 21 нашёл в тогдашнем anonymizeContact — только для
       // отдельного пути DELETE /api/crm/contacts/:id: contact_id = ? не достаёт
       // строку с contact_id = NULL, даже если она про того же человека.
       await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru', consent: { version: 'v1', text: 'текст' } } })
@@ -1449,20 +1456,37 @@ describe('экспорт / импорт / CSV', () => {
     await app.inject({ method: 'POST', url: '/api/pd-requests', payload: { contact: 'm@x.ru', kind: 'delete', note: 'прошу удалить' } })
     // подтверждение личности — обязательный шаг перед исполнением (pending_unverified)
     await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'new', verify_method: 'call' }, headers: { cookie } })
-    await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done', anonymize: true }, headers: { cookie } })
+    await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done', erase: true }, headers: { cookie } })
 
     const dump = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/export', headers: { cookie } })).body)
     expect(dump.version).toBe(DUMP_VERSION)
     expect(dump.pd_requests).toHaveLength(1)
-    expect(dump.audit_log.some((a) => a.action === 'anonymize')).toBe(true)
+    expect(dump.audit_log.some((a) => a.action === 'delete' && a.entity === 'contacts')).toBe(true)
+    // сводка сделок удалённых клиентов (ADR-035) — тоже в дампе
+    expect(dump.deal_totals).toHaveLength(1)
 
-    await app.db.query('DELETE FROM pd_requests; DELETE FROM audit_log')
+    await app.db.query('DELETE FROM pd_requests; DELETE FROM audit_log; DELETE FROM deal_totals')
     const res = await app.inject({ method: 'POST', url: '/api/crm/import', payload: dump, headers: { cookie } })
     expect(res.statusCode).toBe(200)
 
     const restored = await app.db.prepare('SELECT * FROM pd_requests WHERE id = 1').get()
-    expect(restored).toMatchObject({ kind: 'delete', status: 'done', requester: 'm@x.ru', contact_id: 1 })
-    expect((await app.db.prepare("SELECT COUNT(*) c FROM audit_log WHERE action = 'anonymize'").get()).c).toBe(1)
+    expect(restored).toMatchObject({ kind: 'delete', status: 'done', requester: 'm@x.ru', contact_id: null })
+    expect(restored.erased_at).toBeTruthy()
+    expect((await app.db.prepare("SELECT COUNT(*) c FROM audit_log WHERE action = 'delete' AND entity = 'contacts'").get()).c).toBe(1)
+    expect(await app.db.prepare('SELECT stage, deals FROM deal_totals').get()).toEqual({ stage: 'Новый', deals: 1 })
+  })
+
+  it('дамп без сводки (до v15) стирает её: сделки, которые он вернёт, иначе посчитались бы дважды', async () => {
+    await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
+    const old = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/export', headers: { cookie } })).body)
+    delete old.deal_totals
+    old.version = 14
+    expect((await erase(1)).statusCode).toBe(200)
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM deal_totals').get()).c).toBe(1)
+    const res = await app.inject({ method: 'POST', url: '/api/crm/import', payload: old, headers: { cookie } })
+    expect(res.statusCode, res.body).toBe(200)
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM deal_totals').get()).c).toBe(0)
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM deals').get()).c).toBe(1)
   })
 
   it('старый дамп (v1) не стирает сегодняшние записи о ПДн, но рвёт их привязку к контактам', async () => {
@@ -1534,7 +1558,7 @@ describe('экспорт / импорт / CSV', () => {
     expect(row.verified_at).toBeNull()
 
     // и попытка обезличить без подтверждения по-прежнему блокируется после восстановления
-    const anonymize = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { anonymize: true }, headers: { cookie } })
+    const anonymize = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { erase: true }, headers: { cookie } })
     expect(anonymize.statusCode).toBe(400)
     expect(JSON.parse(anonymize.body).error).toBe('not_verified')
   })
@@ -1545,11 +1569,11 @@ describe('экспорт / импорт / CSV', () => {
     expect(JSON.parse(res.body).error).toBe('newer_version')
   })
 
-  it('раунд-трип переживает обезличенный контакт и задачу из воронки возврата', async () => {
+  it('раунд-трип переживает обезличенный (до ADR-035) контакт и задачу из воронки возврата', async () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
     await app.inject({ method: 'PATCH', url: '/api/crm/deals/1', payload: { stage: 'Проиграно', reason: 'дорого' }, headers: { cookie } })
     await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Пётр' }, headers: { cookie } })
-    await app.inject({ method: 'POST', url: '/api/crm/contacts/2/anonymize', headers: { cookie } })
+    await legacyAnonymize(2)
     expect((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE winback_sequence_id IS NOT NULL').get()).c).toBe(3)
 
     const dump = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/export', headers: { cookie } })).body)
@@ -1740,7 +1764,7 @@ describe('дашборд', () => {
 
       await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Ушедший', contact: 'u@x.ru' } })
       await age('deals', 2, 5)
-      await app.inject({ method: 'POST', url: '/api/crm/contacts/2/anonymize', headers: { cookie } })
+      await legacyAnonymize(2)
 
       expect((await cooling())).toHaveLength(0)
     })
@@ -2107,56 +2131,123 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     expect(res.statusCode).toBe(400)
   })
 
-  it('обезличивание стирает ПДн, но сохраняет сделку и её стадию', async () => {
+  it('удаление по требованию удаляет карточку со всем, что о ней есть; сделки — в сводку (ADR-035)', async () => {
     await app.inject({
       method: 'POST',
       url: '/api/leads',
       payload: { name: 'Марина Соколова', contact: '+7 921 555-14-88', task: 'внедрение ИИ', note: 'звонить после 18', transcript: 'Клиент: меня зовут Марина, телефон 555-14-88', source: 'chat', consent: { version: 'v1', text: 'текст политики', accepted_at: '2026-08-01T00:00:00Z' } },
     })
     await app.db.prepare("INSERT INTO tasks (title, contact_id, created_at, updated_at) VALUES ('Позвонить Марине', 1, ?, ?)").run(now(), now())
-    const res = await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
-    expect(res.statusCode).toBe(200)
+    // закрытая сделка — в квартал закрытия по МСК (30.09 21:30 UTC = 1 октября по МСК → IV квартал)
+    await app.inject({ method: 'PATCH', url: '/api/crm/deals/1', payload: { stage: 'Оплачено', amount: 5000 }, headers: { cookie } })
+    await app.db.prepare("UPDATE deals SET created_at = '2025-02-10T10:00:00.000Z', closed_at = '2026-09-30T21:30:00.000Z' WHERE id = 1").run()
+    // открытая — в квартал создания (31.03 22:00 UTC = 1 апреля по МСК → II квартал)
+    await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: 1, title: 'Ещё проект', stage: 'Переговоры', amount: 100 }, headers: { cookie } })
+    await app.db.prepare("UPDATE deals SET created_at = '2025-03-31T22:00:00.000Z' WHERE id = 2").run()
+    // демо-сделка — не настоящая, в сводку не идёт
+    await app.db.prepare("INSERT INTO deals (contact_id, project_id, title, stage, amount, demo, created_at, updated_at) VALUES (1, 1, 'демо', 'Оплачено', 999, 1, ?, ?)").run(now(), now())
 
-    const contact = await app.db.prepare('SELECT * FROM contacts WHERE id = 1').get()
-    expect(contact.name).toBe('Удалённый контакт #1')
-    expect([contact.phone, contact.email, contact.messenger, contact.note]).toEqual(['', '', '', ''])
-    expect(contact.anonymized_at).toBeTruthy()
+    const res = await erase(1)
+    expect(res.statusCode, res.body).toBe(200)
+    expect(JSON.parse(res.body)).toEqual({ ok: true, deals: 3 })
 
-    // сделка на месте — воронка за прошлые периоды не поехала
-    const deal = await app.db.prepare('SELECT * FROM deals WHERE contact_id = 1').get()
-    expect(deal.stage).toBe('Новый')
-    expect(deal.note).toBe('')
-    // транскрипт затёрт, но строка взаимодействия осталась для статистики активности
-    const inter = await app.db.prepare('SELECT * FROM interactions WHERE contact_id = 1').get()
-    expect(inter.note).toBe('')
-    // задачи удалены: обработку требовали прекратить
-    expect((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE contact_id = 1').get()).c).toBe(0)
-    // слепок согласия: requester, version, text, accepted_at — всё затёрто (раунд 20
-    // затирал только requester; раунд 23 указал, что version/text — тоже свободный
-    // текст с публичного эндпоинта, недоказуемо свободный от ПДн). Строка жива.
-    const consent = await app.db.prepare('SELECT * FROM consents WHERE contact_id = 1').get()
-    expect(consent).toMatchObject({ requester: '', version: '', text: '', text_truncated: 0, accepted_at: null })
-    // и всё это попало в журнал
-    expect((await app.db.prepare("SELECT COUNT(*) c FROM audit_log WHERE action = 'anonymize'").get()).c).toBe(1)
+    for (const t of ['contacts', 'deals', 'interactions', 'tasks', 'consents', 'winback_sequences']) {
+      expect((await app.db.prepare(`SELECT COUNT(*) c FROM ${t}`).get()).c, t).toBe(0)
+    }
+    const totals = await app.db.prepare('SELECT project_id, quarter, stage, deals, amount FROM deal_totals ORDER BY quarter').all()
+    expect(totals.map((r) => ({ ...r, amount: Number(r.amount) }))).toEqual([
+      { project_id: 1, quarter: '2025-Q2', stage: 'Переговоры', deals: 1, amount: 100 },
+      { project_id: 1, quarter: '2026-Q4', stage: 'Оплачено', deals: 1, amount: 5000 },
+    ])
+    // итоги на главной не поехали: «Оплачено» и «всего сделок» считают сводку, воронка открытых — нет
+    const dash = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/dashboard', headers: { cookie } })).body)
+    expect(dash.terminal.find((t) => t.stage === 'Оплачено')).toEqual({ stage: 'Оплачено', n: 1, sum: 5000 })
+    expect(dash.counts).toMatchObject({ deals: 2, erasedDeals: 2 })
+    expect(dash.funnel.find((f) => f.stage === 'Переговоры').n).toBe(0)
+    // в журнале — что сделано, без номера карточки
+    expect(await app.db.prepare("SELECT entity_id, contact_id, detail FROM audit_log WHERE action = 'delete' AND entity = 'contacts'").get())
+      .toEqual({ entity_id: null, contact_id: null, detail: 'исполнение запроса субъекта ПДн: удаление; сделок в сводку: 2' })
   })
 
-  it('обезличивание отменяет активную воронку возврата', async () => {
+  it('сводка складывается: две сделки одного квартала и стадии — одна строка', async () => {
+    for (const who of ['a@x.ru', 'b@x.ru']) await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Клиент', contact: who } })
+    await app.db.prepare('UPDATE deals SET amount = 300').run()
+    await erase(1)
+    await erase(2)
+    const rows = await app.db.prepare('SELECT stage, deals, amount FROM deal_totals').all()
+    expect(rows.map((r) => ({ ...r, amount: Number(r.amount) }))).toEqual([{ stage: 'Новый', deals: 2, amount: 600 }])
+    const vizor = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/dashboard?project=nevarium-vizor', headers: { cookie } })).body)
+    expect(vizor.counts.erasedDeals).toBe(0)
+  })
+
+  it('удаление по требованию снимает воронку возврата вместе с её задачами', async () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Пётр', contact: 'p@x.ru' } })
     await app.inject({ method: 'PATCH', url: '/api/crm/deals/1', payload: { stage: 'Проиграно', reason: 'дорого' }, headers: { cookie } })
     expect((await app.db.prepare("SELECT COUNT(*) c FROM winback_sequences WHERE status = 'active'").get()).c).toBe(1)
-    await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
-    expect((await app.db.prepare("SELECT status FROM winback_sequences WHERE id = 1").get()).status).toBe('cancelled')
-    expect((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE contact_id = 1').get()).c).toBe(0)
+    expect((await erase(1)).statusCode).toBe(200)
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM winback_sequences').get()).c).toBe(0)
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM tasks').get()).c).toBe(0)
+    expect((await app.db.prepare('SELECT stage, deals FROM deal_totals').get())).toEqual({ stage: 'Проиграно', deals: 1 })
   })
 
-  it('повторное обезличивание безвредно и не портит заглушку', async () => {
+  it('повторное удаление — 404, сводка не растёт; старый параметр anonymize отвергается', async () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
-    await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
-    const first = (await app.db.prepare('SELECT anonymized_at FROM contacts WHERE id = 1').get()).anonymized_at
-    const res = await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
-    expect(res.statusCode).toBe(200)
-    expect(await app.db.prepare('SELECT name, anonymized_at FROM contacts WHERE id = 1').get())
-      .toEqual({ name: 'Удалённый контакт #1', anonymized_at: first })
+    expect((await erase(1)).statusCode).toBe(200)
+    expect((await erase(1)).statusCode).toBe(404)
+    expect((await app.db.prepare('SELECT deals FROM deal_totals').get()).deals).toBe(1)
+    expect((await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })).statusCode).toBe(404)
+    await app.inject({ method: 'POST', url: '/api/pd-requests', payload: { contact: 'x@x.ru' } })
+    const old = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done', anonymize: true }, headers: { cookie } })
+    expect(old.statusCode).toBe(400)
+    expect(JSON.parse(old.body).error).toBe('anonymize_removed')
+    expect((await app.db.prepare('SELECT status FROM pd_requests WHERE id = 1').get()).status).toBe('pending_unverified')
+  })
+
+  it('удалять по требованию из карточки может только администратор', async () => {
+    await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
+    await app.db.prepare('INSERT INTO users (name,email,password_hash,role,created_at) VALUES (?,?,?,?,?)').run('Сотрудник', 'm@m.ru', await hashPassword('password123'), 'member', now())
+    const memberCookie = (await login('m@m.ru')).headers['set-cookie']
+    const res = await app.inject({ method: 'POST', url: '/api/crm/contacts/1/erase', headers: { cookie: memberCookie } })
+    expect(res.statusCode).toBe(403)
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM contacts').get()).c).toBe(1)
+  })
+
+  describe('уборка: обезличенные до ADR-035 и срок хранения 3 года', () => {
+    const OLD = '2022-01-10T10:00:00.000Z'
+    const oldContact = async (name) => {
+      const id = JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name }, headers: { cookie } })).body).item.id
+      await app.db.prepare('UPDATE contacts SET created_at = ? WHERE id = ?').run(OLD, id)
+      return id
+    }
+
+    it('без обращений дольше 3 лет — удаляется; с недавним обращением или доступом в кабинет — остаётся', async () => {
+      const silent = await oldContact('Молчит')
+      const wrote = await oldContact('Писал в этом году')
+      await app.db.prepare("INSERT INTO interactions (contact_id, type, note, happened_at, created_at, updated_at) VALUES (?, 'call', '', '2026-03-01T10:00:00.000Z', ?, ?)").run(wrote, OLD, OLD)
+      const cabinet = await oldContact('Кабинет открыт')
+      await app.db.prepare("INSERT INTO client_links (contact_id, token_hash, created_at, kind) VALUES (?, 'h-1', ?, 'link')").run(cabinet, OLD)
+      const paid = await oldContact('Оплатил давно')
+      await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: paid, title: 'Ремонт', stage: 'Оплачено', amount: 7000 }, headers: { cookie } })
+      await app.db.prepare('UPDATE deals SET created_at = ?, closed_at = ? WHERE contact_id = ?').run(OLD, OLD, paid)
+      const fresh = JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Новый' }, headers: { cookie } })).body).item.id
+
+      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 2, failed: 0 })
+      const left = (await app.db.prepare('SELECT id FROM contacts ORDER BY id').all()).map((r) => r.id)
+      expect(left).toEqual([wrote, cabinet, fresh])
+      expect(await app.db.prepare('SELECT quarter, stage, deals FROM deal_totals').get()).toEqual({ quarter: '2022-Q1', stage: 'Оплачено', deals: 1 })
+      expect((await app.db.prepare("SELECT COUNT(*) c FROM audit_log WHERE detail LIKE 'удаление по сроку хранения%'").get()).c).toBe(2)
+      // повторный проход ничего не делает
+      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 0, failed: 0 })
+    })
+
+    it('карточки, обезличенные до ADR-035, удаляются уборкой; их сделки — в сводку', async () => {
+      await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
+      await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Пётр', contact: 'p@x.ru' } })
+      await legacyAnonymize(1)
+      expect(await app.runRetentionSweep()).toEqual({ anonymized: 1, expired: 0, failed: 0 })
+      expect((await app.db.prepare('SELECT id FROM contacts').all()).map((r) => r.id)).toEqual([2])
+      expect((await app.db.prepare('SELECT deals FROM deal_totals').get()).deals).toBe(1)
+    })
   })
 
   it('запрос с сайта нельзя исполнить без подтверждения личности', async () => {
@@ -2168,7 +2259,7 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     const done = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done' }, headers: { cookie } })
     expect(done.statusCode).toBe(400)
     expect(JSON.parse(done.body).error).toBe('not_verified')
-    const anonymize = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { anonymize: true }, headers: { cookie } })
+    const anonymize = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { erase: true }, headers: { cookie } })
     expect(anonymize.statusCode).toBe(400)
     expect(JSON.parse(anonymize.body).error).toBe('not_verified')
     expect((await app.db.prepare('SELECT anonymized_at FROM contacts WHERE id = 1').get()).anonymized_at).toBeNull()
@@ -2180,7 +2271,7 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     // весь смысл раздельного человеческого шага верификации исчезает.
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'marina@x.ru' } })
     await app.inject({ method: 'POST', url: '/api/pd-requests', payload: { contact: 'marina@x.ru', kind: 'delete' } })
-    const res = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'new', verify_method: 'call', anonymize: true }, headers: { cookie } })
+    const res = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'new', verify_method: 'call', erase: true }, headers: { cookie } })
     expect(res.statusCode).toBe(400)
     expect(JSON.parse(res.body).error).toBe('not_verified')
     expect((await app.db.prepare('SELECT anonymized_at FROM contacts WHERE id = 1').get()).anonymized_at).toBeNull()
@@ -2222,7 +2313,7 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     expect(rejected.statusCode).toBe(200)
     expect(await app.db.prepare('SELECT status, verified_at FROM pd_requests WHERE id = 1').get()).toMatchObject({ status: 'rejected', verified_at: null })
 
-    const anonymize = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { anonymize: true }, headers: { cookie } })
+    const anonymize = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { erase: true }, headers: { cookie } })
     expect(anonymize.statusCode).toBe(400)
     expect(JSON.parse(anonymize.body).error).toBe('not_verified')
 
@@ -2249,7 +2340,7 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     const combined = await app.inject({
       method: 'PATCH',
       url: '/api/crm/pd-requests/1',
-      payload: { contact_id: 2, anonymize: true },
+      payload: { contact_id: 2, erase: true },
       headers: { cookie },
     })
     expect(combined.statusCode).toBe(400)
@@ -2261,7 +2352,7 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     expect(relink.statusCode).toBe(200)
     expect(await app.db.prepare('SELECT status, verified_at FROM pd_requests WHERE id = 1').get())
       .toMatchObject({ status: 'pending_unverified', verified_at: null })
-    const anonymizeAfter = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { anonymize: true }, headers: { cookie } })
+    const anonymizeAfter = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { erase: true }, headers: { cookie } })
     expect(anonymizeAfter.statusCode).toBe(400)
     expect(JSON.parse(anonymizeAfter.body).error).toBe('not_verified')
   })
@@ -2303,8 +2394,8 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     expect((await app.db.prepare('SELECT contact_id FROM pd_requests WHERE id = 1').get()).contact_id).toBeNull()
   })
 
-  it('участник (не admin) не может исполнить anonymize через PATCH — обход admin_only закрыт', async () => {
-    // Codex поймал: у прямого POST .../anonymize есть admin_only, а у ЭТОГО пути,
+  it('участник (не admin) не может исполнить удаление через PATCH — обход admin_only закрыт', async () => {
+    // Codex поймал: у прямого POST .../anonymize (теперь .../erase) есть admin_only, а у ЭТОГО пути,
     // делающего то же самое (после «подтверждения» тем же участником), проверки не было.
     await app.db.prepare('INSERT INTO users (name,email,password_hash,role,created_at) VALUES (?,?,?,?,?)')
       .run('Участник', 'm@m.ru', (await app.db.prepare('SELECT password_hash h FROM users WHERE id = 1').get()).h, 'member', now())
@@ -2314,37 +2405,39 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     await app.inject({ method: 'POST', url: '/api/pd-requests', payload: { contact: 'marina@x.ru', kind: 'delete' } })
     await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'new', verify_method: 'call' }, headers: { cookie: memberCookie } })
 
-    const res = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { anonymize: true }, headers: { cookie: memberCookie } })
+    const res = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { erase: true }, headers: { cookie: memberCookie } })
     expect(res.statusCode).toBe(403)
     expect(JSON.parse(res.body).error).toBe('admin_only')
     expect((await app.db.prepare('SELECT anonymized_at FROM contacts WHERE id = 1').get()).anonymized_at).toBeNull()
   })
 
-  it('после подтверждения личности: статус done + обезличивание одним действием', async () => {
+  it('после подтверждения личности: статус done + удаление данных одним действием; запрос остаётся подтверждением', async () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'marina@x.ru' } })
     await app.inject({ method: 'POST', url: '/api/pd-requests', payload: { contact: 'marina@x.ru', kind: 'delete' } })
     await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'new', verify_method: 'call' }, headers: { cookie } })
-    const res = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done', anonymize: true }, headers: { cookie } })
+    const res = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done', erase: true }, headers: { cookie } })
     expect(res.statusCode).toBe(200)
-    expect(JSON.parse(res.body).anonymized.name).toBe('Удалённый контакт #1')
+    expect(JSON.parse(res.body)).toEqual({ ok: true, erased: true })
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM contacts').get()).c).toBe(0)
     const row = await app.db.prepare('SELECT * FROM pd_requests WHERE id = 1').get()
-    expect(row.status).toBe('done')
+    expect(row).toMatchObject({ status: 'done', contact_id: null, requester: 'marina@x.ru', verified_method: 'call' })
     expect(row.resolved_at).toBeTruthy()
+    expect(row.erased_at).toBeTruthy()
   })
 
-  it('на запрос «узнать, какие данные есть» обезличивание не срабатывает даже после подтверждения', async () => {
+  it('на запрос «узнать, какие данные есть» удаление не срабатывает даже после подтверждения', async () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'marina@x.ru' } })
     await app.inject({ method: 'POST', url: '/api/pd-requests', payload: { contact: 'marina@x.ru', kind: 'access' } })
     await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'new', verify_method: 'call' }, headers: { cookie } })
-    const res = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { anonymize: true }, headers: { cookie } })
+    const res = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { erase: true }, headers: { cookie } })
     expect(res.statusCode).toBe(400)
     expect(JSON.parse(res.body).error).toBe('kind_not_erasable')
     expect((await app.db.prepare('SELECT anonymized_at FROM contacts WHERE id = 1').get()).anonymized_at).toBeNull()
   })
 
-  it('обезличенный контакт не подхватывается новым запросом по старому адресу', async () => {
+  it('обезличенный до ADR-035 контакт не подхватывается новым запросом по старому адресу', async () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'marina@x.ru' } })
-    await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
+    await app.db.prepare("UPDATE contacts SET anonymized_at = ? WHERE id = 1").run(now())
     await app.inject({ method: 'POST', url: '/api/pd-requests', payload: { contact: 'marina@x.ru' } })
     expect((await app.db.prepare('SELECT contact_id FROM pd_requests WHERE id = 1').get()).contact_id).toBeNull()
   })
@@ -3295,7 +3388,7 @@ describe('обезличивание ПДн сверяет проект конт
 
     const res = await app.inject({
       method: 'PATCH', url: '/api/crm/pd-requests/1',
-      payload: { anonymize: true }, headers: { cookie },
+      payload: { erase: true }, headers: { cookie },
     })
     expect(res.statusCode, 'обезличили контакт чужого проекта').toBe(400)
     expect(JSON.parse(res.body).error).toBe('bad_reference')
@@ -3303,7 +3396,7 @@ describe('обезличивание ПДн сверяет проект конт
     expect(c.anonymized_at, 'контакт всё-таки обезличен').toBeFalsy()
   })
 
-  it('контакт в своём проекте обезличивается как прежде', async () => {
+  it('контакт в своём проекте удаляется как положено', async () => {
     // Парный: проверка не должна сломать законный путь.
     await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Иванов', email: 'i@x.ru' }, headers: { cookie } })
     await app.inject({
@@ -3312,11 +3405,10 @@ describe('обезличивание ПДн сверяет проект конт
     })
     const res = await app.inject({
       method: 'PATCH', url: '/api/crm/pd-requests/1',
-      payload: { anonymize: true }, headers: { cookie },
+      payload: { erase: true }, headers: { cookie },
     })
     expect(res.statusCode).toBe(200)
-    const c = await app.db.prepare('SELECT anonymized_at FROM contacts WHERE id = 1').get()
-    expect(c.anonymized_at).toBeTruthy()
+    expect(await app.db.prepare('SELECT id FROM contacts WHERE id = 1').get()).toBeFalsy()
   })
 })
 
@@ -3404,9 +3496,9 @@ describe('барьер обслуживания: чтение мутаций т�
       await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Иванов' }, headers: { cookie } })
       return app.inject({ method: 'DELETE', url: '/api/crm/contacts/1', headers: { cookie } })
     }],
-    ['прямое обезличивание контакта', async (app, cookie) => {
+    ['удаление по требованию из карточки', async (app, cookie) => {
       await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Иванов' }, headers: { cookie } })
-      return app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })
+      return app.inject({ method: 'POST', url: '/api/crm/contacts/1/erase', headers: { cookie } })
     }],
     ['правка контакта', async (app, cookie) => {
       await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Иванов' }, headers: { cookie } })

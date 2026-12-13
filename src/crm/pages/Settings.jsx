@@ -219,7 +219,7 @@ function UserModal({ existing, onDone, onClose }) {
           </div>
         </label>
         <div className="crm-cap">
-          Минимум {minLen} символов{targetRole === 'admin' ? ' — у администратора доступ к экспорту базы и обезличиванию, порог выше' : ''}.
+          Минимум {minLen} символов{targetRole === 'admin' ? ' — у администратора доступ к экспорту базы и удалению данных клиентов, порог выше' : ''}.
         </div>
         {error && <p className="field-error" role="alert">{error}</p>}
         <div className="crm-form-actions">

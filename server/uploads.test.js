@@ -136,9 +136,9 @@ describe('открыть приём (сотрудник)', () => {
     expect((await crm('POST', '/api/crm/contacts/999999/uploads', { stage_code: 'plumbing' })).statusCode).toBe(404)
   })
 
-  it('обезличенному контакту открыть приём нельзя', async () => {
+  it('контакту, обезличенному до ADR-035, открыть приём нельзя', async () => {
     const id = await vizorClient()
-    await crm('POST', `/api/crm/contacts/${id}/anonymize`)
+    await app.db.prepare("UPDATE contacts SET name = 'Удалённый контакт', phone = '', anonymized_at = ? WHERE id = ?").run(now(), id)
     expect((await crm('POST', `/api/crm/contacts/${id}/uploads`, { stage_code: 'plumbing' })).statusCode).toBe(409)
   })
 
@@ -548,10 +548,10 @@ describe('удаление, обезличивание, слияние, импо
     for (const t of ['upload_requests', 'upload_files', 'reports', 'client_emails']) expect(await count(`SELECT COUNT(*) c FROM ${t} WHERE contact_id = ?`, contactId), t).toBe(0)
   }
 
-  it('обезличивание уносит файлы этапа, отчёты и очередь писем; объекты — в очередь удаления и из бакета', async () => {
+  it('удаление по требованию уносит файлы этапа, отчёты и очередь писем; объекты — в очередь удаления и из бакета', async () => {
     const { id } = await filled()
     expect(s3.store.size).toBe(3)
-    await crm('POST', `/api/crm/contacts/${id}/anonymize`)
+    await crm('POST', `/api/crm/contacts/${id}/erase`)
     await empty(id)
     expect(await count('SELECT COUNT(*) c FROM photo_deletions')).toBe(3)
     await app.photoSweep()
@@ -687,24 +687,24 @@ describe('проверка безопасности 2026-10-22', () => {
     const pending = (await videoUrl(op.id, op.token, { index: 1, size: 10, type: 'video/mp4' })).json().fields.key
     await photo(op.id, op.token, JPEG(), { idx: 0 })
     const photoKey = (await one("SELECT storage_key FROM upload_files WHERE kind = 'photo'")).storage_key
-    await crm('POST', `/api/crm/contacts/${id}/anonymize`)
+    await crm('POST', `/api/crm/contacts/${id}/erase`)
     expect((await one('SELECT not_before FROM photo_deletions WHERE storage_key = ?', pending)).not_before).toBeTruthy()
     expect((await one('SELECT not_before FROM photo_deletions WHERE storage_key = ?', photoKey)).not_before).toBeNull()
   })
 
-  it('фото этапа: контакт обезличили, пока файл летел в хранилище — 404, строки нет, объект в очереди удаления', async () => {
+  it('фото этапа: данные клиента удалили, пока файл летел в хранилище — 404, строки нет, объект в очереди удаления', async () => {
     const id = await vizorClient()
     const op = await openUpload(id)
-    duringPut(() => crm('POST', `/api/crm/contacts/${id}/anonymize`))
+    duringPut(() => crm('POST', `/api/crm/contacts/${id}/erase`))
     expect((await photo(op.id, op.token, JPEG(), { idx: 0 })).statusCode).toBe(404)
     expect(await count('SELECT COUNT(*) c FROM upload_files')).toBe(0)
     await app.photoSweep()
     expect(s3.store.size).toBe(0)
   })
 
-  it('отчёт: контакт обезличили во время загрузки PDF — 404, отчёта нет, объект удалён', async () => {
+  it('отчёт: данные клиента удалили во время загрузки PDF — 404, отчёта нет, объект удалён', async () => {
     const id = await vizorClient()
-    duringPut(() => crm('POST', `/api/crm/contacts/${id}/anonymize`))
+    duringPut(() => crm('POST', `/api/crm/contacts/${id}/erase`))
     expect((await publishReport(PHONE, PDF())).statusCode).toBe(404)
     expect(await count('SELECT COUNT(*) c FROM reports')).toBe(0)
     await app.photoSweep()
@@ -714,7 +714,7 @@ describe('проверка безопасности 2026-10-22', () => {
   it('фото из заявки (ADR-022): контакт удалили во время загрузки — 404, фото не повисает на удалённом человеке', async () => {
     const id = await vizorClient()
     const requestId = `u-${seq}`
-    duringPut(() => crm('POST', `/api/crm/contacts/${id}/anonymize`))
+    duringPut(() => crm('POST', `/api/crm/contacts/${id}/erase`))
     const res = await app.inject({ method: 'POST', url: `/api/leads/${requestId}/photos`, payload: JPEG(), headers: { 'content-type': 'image/jpeg', 'x-photo-index': '0', 'idempotency-key': `${requestId}:0` } })
     expect(res.statusCode).toBe(404)
     expect(await count('SELECT COUNT(*) c FROM lead_photos')).toBe(0)
