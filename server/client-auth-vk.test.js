@@ -4,6 +4,7 @@
 import pg from 'pg'
 import { newDb } from 'pg-mem'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Writable } from 'node:stream'
 import { buildApp } from './app.js'
 import { hashPassword, resetThrottle } from './auth.js'
 import { now } from './db.js'
@@ -261,5 +262,31 @@ describe('изоляция провайдеров', () => {
     const r = await viaVk({ intent: 'login' })
     expect(r.ticket).toBeTruthy()
     expect((await post('/api/client/auth/yandex/exchange', { ticket: r.ticket })).statusCode).toBe(404)
+  })
+})
+
+describe('названия полей ответа VK (дополнение задания 2026-12-11, п. 3)', () => {
+  it('один раз за запуск и без значений: токены и user_id в лог не попадают', async () => {
+    const lines = []
+    const stream = new Writable({ write(chunk, _enc, cb) { lines.push(String(chunk)); cb() } })
+    const pool = await makePool()
+    const logged = await buildApp({ dbConfig: pool, secure: false, nvizorToken: TOKEN, cabinetBaseUrl: SITE, crmBaseUrl: 'https://crm-nevarium.ru', logger: { level: 'info', stream } })
+    try {
+      await logged.ready()
+      for (let i = 0; i < 2; i++) {
+        const started = await logged.inject({ method: 'POST', url: '/api/client/auth/vk/start', payload: { intent: 'login' }, headers: { origin: SITE } })
+        expect(started.statusCode, started.body).toBe(200)
+        const state = new URL(started.json().url).searchParams.get('state')
+        expect((await logged.inject({ method: 'GET', url: `/api/client/auth/vk/callback?code=the-code&state=${encodeURIComponent(state)}&device_id=dev-123` })).statusCode).toBe(302)
+      }
+      const entries = lines.flatMap((l) => l.split('\n')).filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.msg === 'vk: поля ответа провайдера')
+      expect(entries).toHaveLength(1)
+      expect(entries[0].fields).toEqual(['access_token', 'expires_in', 'refresh_token', 'state', 'token_type', 'user_id'])
+      const log = lines.join('')
+      for (const secret of ['vk-access-token', 'vk-refresh-token', String(VK_USER)]) expect(log).not.toContain(secret)
+    } finally {
+      await logged.close()
+      await dropPool(pool)
+    }
   })
 })

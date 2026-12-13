@@ -475,6 +475,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
   detail TEXT DEFAULT '',
   created_at TEXT NOT NULL
 );
+-- Чья карточка (ADR-034, дополнение задания сайта 2026-12-11): номер карточки в журнале — ПДн, пока у оператора есть связь
+-- «номер → человек». Удаление и обезличивание контакта стирают в его записях contact_id, entity_id и номера в detail
+-- (scrubContactAudit в server/audit.js); сами записи остаются. Без внешнего ключа, как consents.contact_id: переживает импорт дампа.
+ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS contact_id INTEGER;
+CREATE INDEX IF NOT EXISTS idx_audit_log_contact ON audit_log(contact_id);
 
 -- Идемпотентность публичного приёма (ТЗ сайта Визор §1.1, ADR-015). Пишутся
 -- только терминальные исходы (200/204/400), никогда 429 — тот обязан оставаться

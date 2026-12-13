@@ -257,7 +257,8 @@ export function registerPhotoRoutes(app, { db, s3, withMutation, audit, now, har
       return true
     })
     if (inserted === null) return reply.code(404).send() // заявку удалили, пока шла загрузка: объект уже в очереди удаления
-    req.log?.info?.({ contactId: intake.contact_id, idx, size: body.length, inserted }, 'lead photo accepted')
+    // Без номера карточки (ADR-034): лог процесса CRM при удалении контакта не почистит.
+    req.log?.info?.({ idx, size: body.length, inserted }, 'lead photo accepted')
     return reply.code(204).send()
   })
 
@@ -280,7 +281,7 @@ export function registerPhotoRoutes(app, { db, s3, withMutation, audit, now, har
       return reply.code(503).send({ error: 'storage_unavailable' })
     }
     if (!buf) return reply.code(404).send({ error: 'not_found' })
-    await audit(req, 'view', 'lead_photos', id, `открыто фото заявки (контакт #${row.contact_id})`)
+    await audit(req, 'view', 'lead_photos', id, `открыто фото заявки (контакт #${row.contact_id})`, undefined, row.contact_id)
     const ext = row.mime === 'image/png' ? 'png' : row.mime === 'image/webp' ? 'webp' : row.mime.startsWith('image/hei') ? 'heic' : 'jpg'
     const name = row.original_name || `photo-${id}.${ext}`
     return reply

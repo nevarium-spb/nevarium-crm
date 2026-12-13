@@ -49,7 +49,7 @@ export const PROVIDERS = {
     authorizeUrl: 'https://oauth.yandex.ru/authorize',
     configured: (c) => Boolean(c?.clientId && c?.clientSecret && c?.redirectUri),
     authorizeParams: () => ({ scope: 'login:avatar' }),
-    async fetchSubject({ config, code, verifier, fetchImpl }) {
+    async fetchSubject({ config, code, verifier, fetchImpl, onFields }) {
       const tokenRes = await fetchImpl('https://oauth.yandex.ru/token', {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -61,7 +61,9 @@ export const PROVIDERS = {
       if (!accessToken) throw new Error('token_missing')
       const infoRes = await fetchImpl('https://login.yandex.ru/info?format=json', { headers: { authorization: `OAuth ${accessToken}` }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
       if (!infoRes.ok) throw new Error(`info_http_${infoRes.status}`)
-      return String((await infoRes.json())?.id ?? '').trim()
+      const info = await infoRes.json()
+      onFields?.(info)
+      return String(info?.id ?? '').trim()
     },
   },
   vk: {
@@ -71,7 +73,7 @@ export const PROVIDERS = {
     authorizeUrl: 'https://id.vk.ru/authorize',
     configured: (c) => Boolean(c?.clientId && c?.redirectUri),
     authorizeParams: () => ({}),
-    async fetchSubject({ config, code, verifier, fetchImpl, state, query }) {
+    async fetchSubject({ config, code, verifier, fetchImpl, state, query, onFields }) {
       // device_id приходит в адресе возврата вместе с code и обязателен при обмене.
       const deviceId = asString(query?.device_id, 200)
       if (!deviceId) throw new Error('device_id_missing')
@@ -83,6 +85,7 @@ export const PROVIDERS = {
       })
       if (!res.ok) throw new Error(`token_http_${res.status}`)
       const body = await res.json()
+      onFields?.(body)
       // Документация: state в ответе обязан совпасть с отправленным, иначе ответ считается подменённым.
       if (body?.state !== undefined && body.state !== state) throw new Error('state_mismatch')
       const id = body?.user_id
@@ -103,6 +106,17 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
   const slug = P.slug
   const base = `/api/client/auth/${slug}`
   const configured = P.configured(config)
+
+  // Названия полей ответа провайдера — один раз за запуск сервера, БЕЗ значений (дополнение задания сайта 2026-12-11, п. 3):
+  // сверить с политикой, что именно отдаёт провайдер (Яндекс — ответ login.yandex.ru/info, VK — ответ обмена кода). Только
+  // ключи верхнего уровня; значения (id, логин, токены) в лог не попадают никогда.
+  let fieldsLogged = false
+  const logFieldsOnce = (body) => {
+    if (fieldsLogged || !body || typeof body !== 'object' || Array.isArray(body)) return
+    fieldsLogged = true
+    const fields = Object.keys(body).slice(0, 50).map((k) => k.replace(/[^\w.-]/g, '').slice(0, 40)).sort()
+    app.log?.info?.({ fields }, `${slug}: поля ответа провайдера`)
+  }
 
   app.options(`${base}/start`, corsPreflight)
   app.options(`${base}/exchange`, corsPreflight)
@@ -174,7 +188,7 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
 
     let subject
     try {
-      subject = await P.fetchSubject({ config, code, verifier: st.code_verifier, fetchImpl, state: stateRaw, query: q })
+      subject = await P.fetchSubject({ config, code, verifier: st.code_verifier, fetchImpl, state: stateRaw, query: q, onFields: logFieldsOnce })
       if (!SUBJECT_RE.test(subject)) throw new Error('id_missing')
     } catch (err) {
       // Только тип сбоя: тело ответа и тексты ошибок могут нести code/токен.
@@ -200,11 +214,11 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
               await tx.prepare('UPDATE client_identities SET subject = ?, created_at = ?, last_login_at = NULL WHERE id = ?').run(subject, ts, mine.id)
               // Прежняя привязка снята — её слепку согласия отметка конца.
               await tx.prepare("UPDATE consents SET unlinked_at = ? WHERE contact_id = ? AND provider = ? AND unlinked_at IS NULL").run(ts, st.contact_id, slug)
-              await audit(systemReq, 'update', 'client_identities', mine.id, `${P.name} перепривязан из кабинета: контакт #${st.contact_id}`, tx)
+              await audit(systemReq, 'update', 'client_identities', mine.id, `${P.name} перепривязан из кабинета: контакт #${st.contact_id}`, tx, st.contact_id)
             } else {
               const info = await tx.prepare('INSERT INTO client_identities (contact_id, provider, subject, created_at) VALUES (?, ?, ?, ?) RETURNING id')
                 .run(st.contact_id, slug, subject, ts)
-              await audit(systemReq, 'create', 'client_identities', info.lastInsertRowid, `${P.name} привязан из кабинета: контакт #${st.contact_id}`, tx)
+              await audit(systemReq, 'create', 'client_identities', info.lastInsertRowid, `${P.name} привязан из кабинета: контакт #${st.contact_id}`, tx, st.contact_id)
             }
           }
           // Слепок согласия — только при linked (в том числе повторное согласие на ту же привязку: каждое согласие — своя строка, как у заявок).
@@ -221,7 +235,7 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
         await tx.prepare("INSERT INTO oauth_states (kind, provider, hash, intent, contact_id, created_at, expires_at) VALUES ('ticket', ?, ?, 'login', ?, ?, ?)")
           .run(slug, hashToken(ticket), ident.contact_id, ts, plusMs(TICKET_TTL_MS))
         await tx.prepare('UPDATE client_identities SET last_login_at = ? WHERE id = ?').run(ts, ident.id)
-        await audit(systemReq, 'login', 'client_identities', ident.id, `вход в кабинет через ${P.name}: контакт #${ident.contact_id}`, tx)
+        await audit(systemReq, 'login', 'client_identities', ident.id, `вход в кабинет через ${P.name}: контакт #${ident.contact_id}`, tx, ident.contact_id)
         return { status: 'logged_in', ticket }
       })
     } catch (err) {
@@ -252,7 +266,7 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
       await tx.prepare("DELETE FROM client_links WHERE contact_id = ? AND kind = 'session' AND expires_at < ?").run(row.contact_id, now())
       const info = await tx.prepare("INSERT INTO client_links (contact_id, token_hash, created_at, expires_on, kind, expires_at) VALUES (?, ?, ?, ?, 'session', ?) RETURNING id")
         .run(row.contact_id, hashToken(token), now(), access.expiresOn, expiresAt)
-      await audit(systemReq, 'create', 'client_links', info.lastInsertRowid, `сессия кабинета выдана (вход через ${P.name}): контакт #${row.contact_id}`, tx)
+      await audit(systemReq, 'create', 'client_links', info.lastInsertRowid, `сессия кабинета выдана (вход через ${P.name}): контакт #${row.contact_id}`, tx, row.contact_id)
       return { token, expiresAt }
     })
     if (!session) return reply.code(404).send({ error: 'not_found' })
@@ -269,7 +283,7 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
       // Отвязка — отзыв согласия: строка удаляется физически (ч. 5 ст. 21 152-ФЗ), слепку согласия — отметка конца.
       const res = await tx.prepare('DELETE FROM client_identities WHERE provider = ? AND contact_id = ?').run(slug, key.contact_id)
       await closeBindingConsents(tx, key.contact_id, now())
-      if (res?.changes) await audit(systemReq, 'delete', 'client_identities', key.contact_id, `${P.name} отвязан клиентом: контакт #${key.contact_id}`, tx)
+      if (res?.changes) await audit(systemReq, 'delete', 'client_identities', null, `${P.name} отвязан клиентом: контакт #${key.contact_id}`, tx, key.contact_id)
     })
     return reply.code(204).send()
   })

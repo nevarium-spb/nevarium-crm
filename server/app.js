@@ -18,6 +18,7 @@ import { createIntake, INTAKE_ROUTES } from './intake.js'
 import { registerAnalyticsRoutes } from './analytics.js'
 import { CHANNEL_CODES, channelTitle, normalizeAttribution } from '../src/shared/attribution.js'
 import { runClientMailQueue } from './client-mail.js'
+import { scrubContactAudit, moveContactAudit } from './audit.js'
 import { LEAD_PLANS, INVOICE_CHANNELS, INVOICE_CONTACT_MAX, normalizeLeadPlan, normalizeInvoice, normalizeLeadEmail, invoiceMessengerValue, invoiceLabel, leadPlanTitle } from '../src/shared/lead-fields.js'
 
 const COOKIE = 'nv_session'
@@ -646,11 +647,15 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
 
   registerNvizorRoutes(app, { db, token: nvizorToken, withMutation, now })
 
-  const audit = async (req, action, entity, id, detail = '', runner = db) => {
-    app.log?.info?.({ user: req.user?.email, action, entity, id, detail }, 'mutation')
+  // contactId — номер карточки клиента, к которому относится запись (ADR-034): по нему удаление и обезличивание контакта
+  // стирают номер карточки в его записях (server/audit.js). Запись о клиенте без него переживёт удаление с номером.
+  const audit = async (req, action, entity, id, detail = '', runner = db, contactId = null) => {
+    // В лог процесса (а значит, в журнал платформы, который CRM не может почистить) — только вид действия: ни номера
+    // записи, ни текста с номером карточки (ADR-034).
+    app.log?.info?.({ user: req.user?.email, action, entity }, 'mutation')
     try {
-      await runner.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(req.user?.id ?? null, req.user?.email ?? '', action, entity, id ?? null, trim(detail, 500), now())
+      await runner.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at, contact_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(req.user?.id ?? null, req.user?.email ?? '', action, entity, id ?? null, trim(detail, 500), now(), contactId ?? null)
     } catch (err) {
       // ВНУТРИ транзакции ошибку глушить НЕЛЬЗЯ — только снаружи. Разница не
       // стилистическая: в PostgreSQL любой упавший оператор переводит транзакцию в
@@ -1116,7 +1121,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
             }
             throw err
           }
-          await audit(req, 'create', name, info.lastInsertRowid, '', tx)
+          await audit(req, 'create', name, info.lastInsertRowid, '', tx, name === 'contacts' ? info.lastInsertRowid : (data.contact_id ?? null))
           created = await tx.prepare(`SELECT * FROM ${name} WHERE id = ?`).get(info.lastInsertRowid)
         })
       } catch (err) {
@@ -1201,7 +1206,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
           const extra = changed ? { closed_at: TERMINAL_STAGES.includes(data.stage) ? now() : null } : {}
           const res = await applyUpdate(tx, extra)
           if (expected && res.changes !== 1) { conflict = true; return }
-          await audit(req, 'update', name, id, undefined, tx)
+          await audit(req, 'update', name, id, undefined, tx, name === 'contacts' ? id : (data.contact_id ?? locked.contact_id ?? null))
           if (!changed) return
           if (data.stage === LOST_STAGE) {
             const seqId = await startWinback(id, req.user.id, req.body?.lostReason, tx)
@@ -1213,7 +1218,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         } else {
           const res = await applyUpdate(tx)
           if (expected && res.changes !== 1) { conflict = true; return }
-          await audit(req, 'update', name, id, undefined, tx)
+          await audit(req, 'update', name, id, undefined, tx, name === 'contacts' ? id : (data.contact_id ?? locked.contact_id ?? null))
         }
       })
       if (notFound) return reply.code(404).send({ error: 'not_found' })
@@ -1237,6 +1242,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       // другому человеку. Заодно исчезает окно, в котором сделку успевают завести
       // между проверкой и удалением.
       let hasDeals = false
+      // Чья карточка — для записи журнала (ADR-034): у сделки, задачи и взаимодействия — их контакт, читаем до удаления.
+      let auditContactId = null
       // Вся цепочка удаления — ОДНОЙ транзакцией (независимая проверка, раунд 26):
       // раньше это были отдельные db.prepare().run() подряд — сбой посреди (диск,
       // прерывание процесса) мог оставить контакт удалённым, а его consents — нет
@@ -1249,6 +1256,9 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
           // phone/email/messenger читаем ДО удаления строки — нужны ниже, чтобы найти
           // осиротевшие legacy-восстановлением слепки согласия того же человека.
           const c = await tx.prepare('SELECT phone, email, messenger, project_id FROM contacts WHERE id = ?').get(id)
+          // Номер карточки в журнале действий стирается вместе с ней (ADR-034) — ДО удаления задач, ссылок и фото: по ним
+          // находятся записи журнала, написанные до появления audit_log.contact_id.
+          await scrubContactAudit(tx, id)
           await tx.prepare('DELETE FROM tasks WHERE contact_id = ?').run(id)
           await tx.prepare('DELETE FROM interactions WHERE contact_id = ?').run(id)
           // Фото заявок (ADR-022): строки — сразу, объекты из бакета — очередью в этой же транзакции.
@@ -1279,6 +1289,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
             await tx.prepare(`DELETE FROM consents WHERE id IN (${marks})`).run(...orphanIds)
           }
         }
+        if (name !== 'contacts') auditContactId = (await tx.prepare(`SELECT contact_id FROM ${name} WHERE id = ?`).get(id))?.contact_id ?? null
         if (name === 'deals') {
           // Серии возврата ссылаются на сделку внешним ключом — без этой уборки
           // удаление сделки упало бы на FOREIGN KEY.
@@ -1299,7 +1310,9 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         await tx.prepare(`DELETE FROM ${name} WHERE id = ?`).run(id)
       })
       if (hasDeals) return reply.code(409).send({ error: 'has_deals', hint: 'архивируйте контакт' })
-      await audit(req, 'delete', name, id)
+      // Удалённая карточка — запись без её номера (ADR-034): что удалено и когда, но не чья.
+      if (name === 'contacts') await audit(req, 'delete', name, null)
+      else await audit(req, 'delete', name, id, '', db, auditContactId)
       return { ok: true }
     })
   }
@@ -1502,7 +1515,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // У таблиц вне ENTITIES нет конфига CRUD — перечисляем их колонки явно.
     const PLAIN_COLS = {
       pd_requests: ['contact_id', 'kind', 'status', 'requester', 'note', 'source', 'project_id', 'due_date', 'resolved_at', 'resolved_by', 'verified_at', 'verified_by', 'verified_method', 'created_at', 'updated_at'],
-      audit_log: ['user_id', 'user_email', 'action', 'entity', 'entity_id', 'detail', 'created_at'],
+      audit_log: ['user_id', 'user_email', 'action', 'entity', 'entity_id', 'detail', 'created_at', 'contact_id'],
       consents: ['contact_id', 'deal_id', 'project_id', 'requester', 'version', 'text', 'text_truncated', 'accepted_at', 'created_at', 'provider', 'unlinked_at'],
       nvizor_free_reports: ['record_id', 'object_ref', 'client_name', 'phone_key', 'devices', 'locations', 'photo_hashes', 'used_at', 'created_at'],
       entitlements: ['contact_id', 'project_id', 'plan', 'starts_on', 'expires_on', 'period_days', 'checks_per_period', 'objects', 'stages', 'urgent', 'weekend', 'urgent_paid', 'weekend_paid',
@@ -1913,10 +1926,14 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // ниже, чтобы найти осиротевшие слепки согласия ДО того, как значения исчезнут.
     const contact = await tx.prepare('SELECT id, phone, email, messenger, project_id, anonymized_at FROM contacts WHERE id = ? FOR UPDATE').get(contactId)
     if (!contact) return null
-    if (contact.anonymized_at) return contact // повторный вызов безвреден
+    // Повторный вызов безвреден; номер карточки в журнале стирает и он — для карточек, обезличенных до ADR-034.
+    if (contact.anonymized_at) { await scrubContactAudit(tx, contactId); return contact }
 
     const ts = now()
     const doAnonymize = async (tx) => {
+      // 0. Номер карточки в журнале действий (ADR-034) — ДО удаления задач, ссылок и фото: по ним находятся записи
+      //    журнала, написанные до появления audit_log.contact_id.
+      await scrubContactAudit(tx, contactId)
       // 1. Сам контакт: имя-заглушка, все опознающие поля пусты
       await tx.prepare(`UPDATE contacts SET name = ?, company = '', phone = '', email = '', messenger = '',
         note = '', anonymized_at = ?, updated_at = ? WHERE id = ?`)
@@ -1970,7 +1987,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       }
       // Аудит — ВНУТРИ той же транзакции, на том же tx: иначе (пул вместо
       // конкретного соединения) запись коммитится независимо от исхода анонимизации.
-      await audit(req, 'anonymize', 'contacts', contactId, 'исполнение запроса субъекта ПДн', tx)
+      // Без номера карточки (ADR-034): что сделано и когда. Чей запрос исполнен — в самом запросе (pd_requests).
+      await audit(req, 'anonymize', 'contacts', null, 'исполнение запроса субъекта ПДн', tx)
     }
     await doAnonymize(tx)
     return await tx.prepare('SELECT id, name, anonymized_at FROM contacts WHERE id = ?').get(contactId)
@@ -2286,6 +2304,9 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
           keep.archived && drop.archived ? 1 : 0, keep.suspicious && drop.suspicious ? 1 : 0,
           Number(keep.email_opt_out) || Number(drop.email_opt_out) ? 1 : 0, ts, keepId)
 
+      // Записи журнала слитой карточки переходят к оставшейся (ADR-034) — ДО удаления дублей отчётов и привязок ниже: по
+      // ним находятся записи, написанные до появления audit_log.contact_id. Иначе удаление оставшейся их бы не нашло.
+      await moveContactAudit(tx, dropId, keepId)
       // Отчёт с тем же номером у обеих карточек: у reports уникальна пара (контакт, номер) — лишнюю копию убираем, объект в очередь.
       await tx.prepare('INSERT INTO photo_deletions (storage_key, created_at) SELECT storage_key, CAST(? AS TEXT) FROM reports WHERE contact_id = ? AND number IN (SELECT number FROM reports WHERE contact_id = ?)').run(ts, dropId, keepId)
       await tx.prepare('DELETE FROM reports WHERE contact_id = ? AND number IN (SELECT number FROM reports WHERE contact_id = ?)').run(dropId, keepId)
@@ -2301,7 +2322,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       }
       await tx.prepare('DELETE FROM contacts WHERE id = ?').run(dropId)
       // В журнале — только номера и счётчики, без персональных данных.
-      await audit(req, 'merge', 'contacts', keepId, `слита карточка #${dropId}: ${Object.entries(moved).map(([t, n]) => `${t} ${n}`).join(', ') || 'без связанных записей'}`, tx)
+      await audit(req, 'merge', 'contacts', keepId, `слита карточка #${dropId}: ${Object.entries(moved).map(([t, n]) => `${t} ${n}`).join(', ') || 'без связанных записей'}`, tx, keepId)
     })
     if (refusal) return reply.code(refusal[0]).send({ error: refusal[1] })
     return { ok: true, contact: await db.prepare('SELECT * FROM contacts WHERE id = ?').get(keepId), moved }
@@ -2735,7 +2756,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         await enqueue(tx, 'lead', {
           projectName: project?.display_name || '',
           source: isChat ? 'чат' : 'форма',
-          contactId: inner.contactId,
+          // Без номера карточки (ADR-034): ссылка в уведомлении ведёт на главную CRM.
           suspicious,
           // repeat/returned — не ПДн: это про историю обращения, а не про человека
           repeat: Boolean(inner.repeat),
@@ -2752,7 +2773,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       // Транзакция закоммичена — только теперь эскалация считается отправленной.
       if (pendingQuotaWarn !== null) { leadQuotaWarnedAt.set(pendingQuotaWarn, Date.now()); pendingQuotaWarn = null }
 
-      app.log?.info?.({ contactId, projectId, suspicious, repeat: result.repeat }, 'lead accepted')
+      // Без номера карточки (ADR-034): лог процесса уходит в журнал платформы, который CRM не может почистить при удалении.
+      app.log?.info?.({ projectId, suspicious, repeat: result.repeat }, 'lead accepted')
       return reply.code(204).send()
     } catch (err) {
       // Наш захват перехватили по аренде: работа откачена, а логическая отправка
@@ -2916,7 +2938,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       if (!(await idempotencyFinish(claim.id, 204, tx))) throw new IdempotencyLost()
       return { id: info.lastInsertRowid, matched: Boolean(found) }
     })
-    app.log?.info?.({ id: accepted.id, kind, projectId, matched: accepted.matched, suspicious }, 'pd request accepted')
+    app.log?.info?.({ kind, projectId, matched: accepted.matched, suspicious }, 'pd request accepted')
     return reply.code(204).send()
     } catch (err) {
       // Наш захват перехватили по аренде: работа откачена, а логическая отправка

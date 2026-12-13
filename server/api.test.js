@@ -1326,7 +1326,7 @@ describe('outbox: лид не теряется при падении Telegram и
     expect(leadMessage({ projectName: '<script>' })).toContain('&lt;script&gt;')
   })
 
-  it('уведомление не содержит персональных данных, только проект, источник и ссылку', async () => {
+  it('уведомление не содержит персональных данных, только проект, источник и ссылку на главную CRM', async () => {
     await app.inject({
       method: 'POST',
       url: '/api/leads',
@@ -1338,11 +1338,14 @@ describe('outbox: лид не теряется при падении Telegram и
     const text = leadMessage(payload, { CRM_BASE_URL: 'https://crm.example.ru/' })
     expect(text).not.toMatch(/Марина|555-14-88|секретная|подробности/)
     expect(text).toContain('Невариум Лаб ИИ')
-    expect(text).toContain('https://crm.example.ru/crm/contacts/1')
+    // Без номера карточки (ADR-034): ни в очереди, ни в ссылке.
+    expect(payload).not.toHaveProperty('contactId')
+    expect(text).toContain('Открыть: https://crm.example.ru/crm')
+    expect(text).not.toContain('/crm/contacts')
   })
 
   it('без CRM_BASE_URL уведомление всё равно уходит, просто без ссылки', () => {
-    const text = leadMessage({ projectName: 'Невариум Визор', source: 'форма', contactId: 7 }, {})
+    const text = leadMessage({ projectName: 'Невариум Визор', source: 'форма' }, {})
     expect(text).toContain('Невариум Визор')
     expect(text).not.toContain('http')
   })
@@ -3490,10 +3493,11 @@ describe('восстановление из дампа: блокеры, найд
   })
 
   it('очередь уведомлений очищается импортом — иначе уйдут ПДн другого человека', async () => {
-    // outbox намеренно обезличен: в нём только contactId, а имя и телефон достаются
-    // из БД В МОМЕНТ ОТПРАВКИ (ADR-009). После восстановления контакты заменены
-    // целиком, и пережившая импорт строка разрешила бы свой contactId в другого
-    // человека (до ADR-018 — его ПДн ушли бы в MAX; теперь — ссылка на чужую карточку).
+    // outbox намеренно обезличен: раньше в нём был только contactId, а имя и телефон
+    // доставались из БД В МОМЕНТ ОТПРАВКИ (ADR-009). После восстановления контакты
+    // заменены целиком, и пережившая импорт строка разрешила бы свой contactId в другого
+    // человека (до ADR-018 — его ПДн ушли бы в MAX). С ADR-034 номера в очереди нет, но
+    // уведомление о заявке, которой после восстановления нет, всё равно уходить не должно.
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
     expect((await app.db.prepare('SELECT COUNT(*) c FROM outbox').get()).c).toBeGreaterThan(0)
 

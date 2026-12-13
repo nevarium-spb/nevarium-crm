@@ -532,6 +532,38 @@ describe('журнал запросов без параметров адреса
       await dropPool(pool)
     }
   })
+
+  it('названия полей ответа Яндекса — один раз за запуск и без значений (дополнение задания 2026-12-11, п. 3)', async () => {
+    const lines = []
+    const stream = new Writable({ write(chunk, _enc, cb) { lines.push(String(chunk)); cb() } })
+    // Подмена — ДО buildApp: адрес обмена берётся при регистрации маршрутов.
+    vi.stubGlobal('fetch', async (url) => {
+      if (String(url).startsWith('https://oauth.yandex.ru/token')) return new Response(JSON.stringify({ access_token: 'SECRET-TOKEN', token_type: 'bearer' }), { status: 200 })
+      if (String(url).startsWith('https://login.yandex.ru/info')) {
+        return new Response(JSON.stringify({ id: ACCOUNT_A, login: 'SECRET-LOGIN', client_id: 'SECRET-CLIENT', psuid: 'SECRET-PSUID', default_avatar_id: 'SECRET-AVATAR', is_avatar_empty: false }), { status: 200 })
+      }
+      throw new Error(`неожиданный запрос ${url}`)
+    })
+    const pool = await makePool()
+    const logged = await buildApp({ dbConfig: pool, secure: false, nvizorToken: TOKEN, cabinetBaseUrl: SITE, crmBaseUrl: 'https://crm-nevarium.ru', logger: { level: 'info', stream } })
+    try {
+      await logged.ready()
+      for (let i = 0; i < 2; i++) {
+        const started = await logged.inject({ method: 'POST', url: '/api/client/auth/yandex/start', payload: { intent: 'login' }, headers: { origin: SITE } })
+        expect(started.statusCode, started.body).toBe(200)
+        const state = new URL(started.json().url).searchParams.get('state')
+        expect((await logged.inject({ method: 'GET', url: `/api/client/auth/yandex/callback?code=the-code&state=${encodeURIComponent(state)}` })).statusCode).toBe(302)
+      }
+      const entries = lines.flatMap((l) => l.split('\n')).filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.msg === 'yandex: поля ответа провайдера')
+      expect(entries).toHaveLength(1)
+      expect(entries[0].fields).toEqual(['client_id', 'default_avatar_id', 'id', 'is_avatar_empty', 'login', 'psuid'])
+      const log = lines.join('')
+      for (const secret of ['SECRET-', ACCOUNT_A]) expect(log).not.toContain(secret)
+    } finally {
+      await logged.close()
+      await dropPool(pool)
+    }
+  })
 })
 
 describe('слияние дублей', () => {
@@ -579,13 +611,13 @@ describe('слияние дублей', () => {
   })
 })
 
-describe('дамп (v13)', () => {
+describe('дамп (v14)', () => {
   it('экспорт → импорт сохраняет привязки; незавершённые входы стираются', async () => {
     const id = await vizorClient()
     await link(await linkKey())
     await post('/api/client/auth/yandex/start', { intent: 'login' })
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(13)
+    expect(dump.version).toBe(14)
     expect(dump.client_identities).toHaveLength(1)
     expect(dump).not.toHaveProperty('oauth_states')
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)

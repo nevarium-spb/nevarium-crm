@@ -32,7 +32,8 @@ export async function sendTelegram(text, env = process.env, fetchImpl = fetch) {
   const res = await fetchImpl(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
+    // Без превью ссылки (ADR-034): иначе Telegram сам открывает ссылку со своих серверов.
+    body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true } }),
     signal: AbortSignal.timeout(10_000),
   })
   if (!res.ok) throw await channelError('Telegram', res)
@@ -47,6 +48,8 @@ export async function sendMax(text, env = process.env, fetchImpl = fetch) {
   if (!token || !chatId) throw new Error('MAX_BOT_TOKEN/MAX_CHAT_ID не заданы')
   const url = new URL(`${MAX_API}/messages`)
   url.searchParams.set('chat_id', chatId)
+  // Без превью ссылки (ADR-034) — параметр адреса, не тела (документация dev.max.ru, POST /messages, сверено 2026-12-13).
+  url.searchParams.set('disable_link_preview', 'true')
   const res = await fetchImpl(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', Authorization: token },
@@ -61,20 +64,25 @@ export async function sendMax(text, env = process.env, fetchImpl = fetch) {
  * Telegram — зарубежный сервис, а имя и телефон клиента по 152-ФЗ должны
  * оставаться в российском контуре. MAX российский, но по решению владельца
  * (ADR-018) и туда уходит то же обезличенное сообщение. Поэтому здесь только
- * проект, источник и ссылка на карточку: сами данные открываются в CRM после входа.
+ * проект, источник и ссылка на главную CRM: сами данные открываются в CRM после входа.
  * Менять формат — только не возвращая сюда поля клиента.
+ *
+ * Ссылка — БЕЗ номера карточки (ADR-034, 2026-12-13): номер карточки — ПДн, пока у
+ * оператора есть связь «номер → человек», а сообщение в мессенджере CRM стереть не может
+ * (Telegram к тому же зарубежный — трансграничная передача). Главная CRM показывает и новую
+ * заявку («Новые лиды»), и повторную («Последние действия»). Не возвращай сюда contactId.
  */
 export function leadMessage(lead, env = process.env) {
   const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const base = String(env.CRM_BASE_URL || '').trim().replace(/\/+$/, '')
-  const link = base && lead.contactId ? `${base}/crm/contacts/${lead.contactId}` : null
+  const link = base ? `${base}/crm` : null
   const lines = [
     `${leadHeader(lead)}${lead.suspicious ? ' ⚠️ подозрительная' : ''}`,
     lead.projectName ? `Проект: <b>${esc(lead.projectName)}</b>` : null,
     lead.source ? `Источник: ${esc(lead.source)}` : null,
     // Тариф — не ПДн (задание сайта 2026-10-16); контакт для счёта сюда не попадает никогда.
     lead.plan ? `Тариф: ${esc(leadPlanTitle(lead.plan))}` : null,
-    link ? `Открыть: ${esc(link)}` : 'Детали — в CRM, карточка заявки',
+    link ? `Открыть: ${esc(link)}` : 'Детали — в CRM, на главной',
   ]
   return lines.filter(Boolean).join('\n')
 }
@@ -135,10 +143,10 @@ export function startOutboxWorker(db, { intervalMs = 30_000, senders = { tg: sen
         for (const row of rows) {
           try {
             // Текст собирается В ТРАНЗАКЦИИ ПОД БАРЬЕРОМ и с перепроверкой строки
-            // (найдено red team). Очередь намеренно обезличена: в ней только
-            // contactId. До ADR-018 имя и телефон для MAX доставались из БД ИМЕННО
-            // ЗДЕСЬ; теперь ПДн не читаются вовсе, но перепроверка по-прежнему не даёт
-            // отправить ссылку на карточку, которую восстановление уже подменило.
+            // (найдено red team). Очередь намеренно обезличена: с ADR-034 в ней нет и
+            // номера карточки (раньше был contactId). До ADR-018 имя и телефон для MAX
+            // доставались из БД ИМЕННО ЗДЕСЬ; теперь ПДн не читаются вовсе, а перепроверка
+            // не даёт отправить уведомление о заявке, которую восстановление уже откатило.
             // Партия из 10 строк с таймаутом отправки 10 c растягивается на минуты,
             // и восстановление дампа успевало закоммититься посреди неё: строку
             // очереди импорт уже удалил, контакты заменены целиком — и следующая

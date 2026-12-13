@@ -103,7 +103,32 @@ export async function openDb(dbConfig) {
   // (явно, а не через IDENTITY: pg-mem не двигает счётчик после явных id; на Postgres resync ниже подстраховывает).
   await ensureSeedProjects(db, pool)
 
+  // Номер карточки в старых строках очереди уведомлений (ADR-034) — стирается на каждом старте, идемпотентно.
+  await scrubOutboxCardNumbers(db)
+
   return db
+}
+
+/**
+ * До 2026-12-13 строка очереди о заявке несла `contactId`, а напоминание о тарифе — ссылку `…/crm/contacts/N` (ADR-034:
+ * номер карточки — ПДн, пока у оператора есть связь «номер → человек»). Новые строки номера не несут; здесь чистятся
+ * старые, в том числе ещё не отправленные — они уйдут со ссылкой без номера. Чистые строки не трогаются.
+ */
+export async function scrubOutboxCardNumbers(db) {
+  const rows = await db.prepare("SELECT id, payload FROM outbox WHERE payload LIKE '%contactId%' OR payload LIKE '%/crm/contacts/%'").all()
+  let changed = 0
+  for (const r of rows) {
+    let p
+    try { p = JSON.parse(r.payload) } catch { continue }
+    if (!p || typeof p !== 'object' || Array.isArray(p)) continue
+    delete p.contactId
+    if (typeof p.text === 'string') p.text = p.text.replace(/\/crm\/contacts\/\d+/g, '/crm/tasks')
+    const next = JSON.stringify(p)
+    if (next === r.payload) continue
+    await db.prepare('UPDATE outbox SET payload = ? WHERE id = ?').run(next, r.id)
+    changed++
+  }
+  return changed
 }
 
 /** Добавляет недостающие проекты из SEED_PROJECTS (см. комментарий в openDb). Отдельной функцией — чтобы тест мог вызвать её на «старой» базе. */
@@ -225,7 +250,8 @@ const DEMO_FILTERED = new Set()
 // v11 (2026-10-23): у deals колонки источника channel/utm_source/utm_medium/utm_campaign/ref_host/landing (ADR-027).
 // v12 (2026-11-01): таблица client_identities и колонки client_links.kind/expires_at (вход клиента через Яндекс ID, ADR-029).
 // v13 (2026-12-11): у consents колонки provider/unlinked_at (согласие на привязку Яндекс ID / VK ID).
-export const DUMP_VERSION = 13
+// v14 (2026-12-13): у audit_log колонка contact_id (номер карточки в журнале стирается с её удалением, ADR-034).
+export const DUMP_VERSION = 14
 
 /**
  * Дамп — ОДИН согласованный снимок базы, не серия независимых чтений

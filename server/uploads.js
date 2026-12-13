@@ -195,7 +195,8 @@ export function createUploads({ db, s3, withMutation, audit, now, mskToday, hard
         return false
       })
       if (gone) return reply.code(404).send()
-      req.log?.info?.({ contactId: up.contact_id, upload: up.id, idx, size: body.length }, 'stage photo accepted')
+      // Без номера карточки и приёма (ADR-034): лог процесса CRM при удалении контакта не почистит.
+      req.log?.info?.({ idx, size: body.length }, 'stage photo accepted')
       return reply.code(204).send()
     })
 
@@ -280,7 +281,7 @@ export function createUploads({ db, s3, withMutation, audit, now, mskToday, hard
         : null
       if (!row) return reply.code(404).send({ error: 'not_found' })
       if (!s3.configured) return reply.code(503).send({ error: 'storage_unavailable' })
-      await audit(systemReq('клиент'), 'view', 'reports', row.id, `скачан клиентом отчёт ${row.number} (контакт #${row.contact_id})`)
+      await audit(systemReq('клиент'), 'view', 'reports', row.id, `скачан клиентом отчёт ${row.number} (контакт #${row.contact_id})`, undefined, row.contact_id)
       const safeNumber = String(row.number).replace(/[^\w.-]+/g, '_')
       return sendStream(reply, row.storage_key, {
         mime: 'application/pdf', size: row.size,
@@ -342,7 +343,7 @@ export function createUploads({ db, s3, withMutation, audit, now, mskToday, hard
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
           .run(contactId, dealId, stageCode, stageTitle, kind, limits.photos, limits.videos, today, expiresOn, req.user?.id ?? null, now())
         const url = await issueLink(tx, contactId)
-        await audit(req, 'create', 'upload_requests', info.lastInsertRowid, `открыт приём фото этапа «${stageTitle}» (${kind}) до ${expiresOn}: контакт #${contactId}`, tx)
+        await audit(req, 'create', 'upload_requests', info.lastInsertRowid, `открыт приём фото этапа «${stageTitle}» (${kind}) до ${expiresOn}: контакт #${contactId}`, tx, contactId)
         const mail = await enqueueClientMail(tx, { kind: 'upload_request', contactId, params: { stage: stageTitle, until: expiresOn }, now, today })
         result = [200, {
           ok: true, id: info.lastInsertRowid, url, expiresOn, mail,
@@ -360,7 +361,7 @@ export function createUploads({ db, s3, withMutation, audit, now, mskToday, hard
         if (!u) return false
         if (!u.closed_at) {
           await tx.prepare('UPDATE upload_requests SET closed_at = ? WHERE id = ?').run(now(), id)
-          await audit(req, 'update', 'upload_requests', id, `приём закрыт («Принято»): контакт #${u.contact_id}`, tx)
+          await audit(req, 'update', 'upload_requests', id, `приём закрыт («Принято»): контакт #${u.contact_id}`, tx, u.contact_id)
         }
         return true
       })
@@ -372,7 +373,7 @@ export function createUploads({ db, s3, withMutation, audit, now, mskToday, hard
       if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_id' })
       const f = await db.prepare("SELECT id, contact_id, storage_key, mime, size, original_name FROM upload_files WHERE id = ? AND state = 'ready'").get(id)
       if (!f) return reply.code(404).send({ error: 'not_found' })
-      await audit(req, 'view', 'upload_files', id, `открыт файл этапа (контакт #${f.contact_id})`)
+      await audit(req, 'view', 'upload_files', id, `открыт файл этапа (контакт #${f.contact_id})`, undefined, f.contact_id)
       const ext = f.mime.startsWith('video/') ? (f.mime === 'video/quicktime' ? 'mov' : 'mp4') : f.mime === 'image/png' ? 'png' : f.mime === 'image/webp' ? 'webp' : f.mime.startsWith('image/hei') ? 'heic' : 'jpg'
       return sendStream(reply, f.storage_key, { mime: f.mime, size: f.size, disposition: contentDisposition(`file-${id}.${ext}`, f.original_name || `file-${id}.${ext}`) })
     })
@@ -389,7 +390,7 @@ export function createUploads({ db, s3, withMutation, audit, now, mskToday, hard
       if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_id' })
       const r = await db.prepare('SELECT id, contact_id, number, storage_key, size FROM reports WHERE id = ?').get(id)
       if (!r) return reply.code(404).send({ error: 'not_found' })
-      await audit(req, 'view', 'reports', id, `открыт отчёт ${r.number} (контакт #${r.contact_id})`)
+      await audit(req, 'view', 'reports', id, `открыт отчёт ${r.number} (контакт #${r.contact_id})`, undefined, r.contact_id)
       const safeNumber = String(r.number).replace(/[^\w.-]+/g, '_')
       return sendStream(reply, r.storage_key, { mime: 'application/pdf', size: r.size, disposition: contentDisposition(`Nevarium-Vizor-${safeNumber}.pdf`, `Невариум Визор — ${r.number}.pdf`) })
     })
@@ -429,7 +430,7 @@ export function createUploads({ db, s3, withMutation, audit, now, mskToday, hard
       if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_id' })
       const f = await db.prepare("SELECT id, contact_id, storage_key, mime, size, original_name FROM upload_files WHERE id = ? AND state = 'ready'").get(id)
       if (!f) return reply.code(404).send({ error: 'not_found' })
-      await audit(nvReq, 'view', 'upload_files', id, `файл этапа выдан приложению NVizor (контакт #${f.contact_id})`)
+      await audit(nvReq, 'view', 'upload_files', id, `файл этапа выдан приложению NVizor (контакт #${f.contact_id})`, undefined, f.contact_id)
       return sendStream(reply, f.storage_key, { mime: f.mime, size: f.size, disposition: contentDisposition(`file-${id}`, f.original_name || `file-${id}`) })
     })
 
@@ -441,7 +442,7 @@ export function createUploads({ db, s3, withMutation, audit, now, mskToday, hard
         if (!u) return false
         if (!u.closed_at) {
           await tx.prepare('UPDATE upload_requests SET closed_at = ? WHERE id = ?').run(now(), id)
-          await audit(nvReq, 'update', 'upload_requests', id, `приём закрыт экспертом (NVizor): контакт #${u.contact_id}`, tx)
+          await audit(nvReq, 'update', 'upload_requests', id, `приём закрыт экспертом (NVizor): контакт #${u.contact_id}`, tx, u.contact_id)
         }
         return true
       })
@@ -488,12 +489,12 @@ export function createUploads({ db, s3, withMutation, audit, now, mskToday, hard
           await queueKey(tx, cur.storage_key)
           await tx.prepare('UPDATE reports SET record_id = ?, version = ?, stage = ?, published_at = ?, storage_key = ?, size = ?, sha256 = ? WHERE id = ?')
             .run(recordId, version, stage, publishedAt, key, body.length, sha256hex(body), cur.id)
-          await audit(nvReq, 'update', 'reports', cur.id, `отчёт ${number}: новая версия ${version} (контакт #${contactId})`, tx)
+          await audit(nvReq, 'update', 'reports', cur.id, `отчёт ${number}: новая версия ${version} (контакт #${contactId})`, tx, contactId)
           return 'replaced'
         }
         const info = await tx.prepare('INSERT INTO reports (contact_id, record_id, number, version, stage, published_at, storage_key, size, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
           .run(contactId, recordId, number, version, stage, publishedAt, key, body.length, sha256hex(body), ts)
-        await audit(nvReq, 'create', 'reports', info.lastInsertRowid, `отчёт ${number} опубликован в кабинете (контакт #${contactId})`, tx)
+        await audit(nvReq, 'create', 'reports', info.lastInsertRowid, `отчёт ${number} опубликован в кабинете (контакт #${contactId})`, tx, contactId)
         // Письмо «отчёт готов» — только о НОВОМ отчёте, не о новой версии того же номера.
         return enqueueClientMail(tx, { kind: 'report_ready', contactId, params: { number }, now, today })
       })

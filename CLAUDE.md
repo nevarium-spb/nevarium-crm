@@ -16,10 +16,10 @@
   «заменено», план в `nevarium-lab#3`), фронт: React + react-router + Vite (`src/crm/`).
 - `node server/dev.js` — бэкенд :3001 (требует `DATABASE_URL` в окружении — SQLite-файла по
   умолчанию больше нет). `npm run dev` — фронт :5173 (прокси `/api`→:3001).
-- `npm test` — 537 тестов на `pg-mem` (`server/tectum.test.js`, `server/intake.test.js`, `server/api.test.js`, `server/nvizor.test.js`, `server/merge.test.js`, `server/uploads.test.js`,
+- `npm test` — 552 теста на `pg-mem` (`server/audit.test.js`, `server/tectum.test.js`, `server/intake.test.js`, `server/api.test.js`, `server/nvizor.test.js`, `server/merge.test.js`, `server/uploads.test.js`,
   `server/entitlements.test.js`, `server/account.test.js`, `server/lead-fields.test.js`, `server/photos.test.js`,
-  `server/launch-dump.test.js`, `server/analytics.test.js`, `server/client-auth.test.js`, `server/client-auth-vk.test.js`, `src/crm/neva/parser.test.js`): 530 зелёных + 7
-  намеренно пропущенных (все в `api.test.js`; сверено 2026-12-11 после согласия на привязку, ADR-033). Пропущенные проверяют то,
+  `server/launch-dump.test.js`, `server/analytics.test.js`, `server/client-auth.test.js`, `server/client-auth-vk.test.js`, `src/crm/neva/parser.test.js`): 545 зелёных + 7
+  намеренно пропущенных (все в `api.test.js`; сверено 2026-12-13 после стирания номера карточки в журнале, ADR-034). Пропущенные проверяют то,
   чего `pg-mem` не эмулирует: реальный откат транзакции, принадлежность запроса
   соединению (его connect() отдаёт сам пул), SQLSTATE у ошибок и ожидание блокировок.
 - **`TEST_DATABASE_URL` — прогон того же набора на настоящем Postgres**, где эти семь
@@ -128,10 +128,12 @@
   историческое). **Ни в один канал не уходит ничего с ПДн** (ADR-018, 2026-10-04, решение
   владельца). Для Telegram это ещё и закон (152-ФЗ, ADR-009: зарубежный сервис,
   трансграничная передача); MAX российский, ПДн туда было бы можно, но не шлём.
-  - Оба канала получают один и тот же `leadMessage()`: только проект, источник,
-    `contactId`, `suspicious` — никаких имён, телефонов, текста заявки. Ссылка на
-    карточку — из `CRM_BASE_URL`. `leadMessageFull()` (имя/контакт/задача для MAX) удалён.
-    `outbox.payload` по-прежнему обезличен.
+  - Оба канала получают один и тот же `leadMessage()`: только проект, источник, тариф,
+    `suspicious` — никаких имён, телефонов, текста заявки. **Ссылка — на главную CRM
+    (`CRM_BASE_URL` + `/crm`), БЕЗ номера карточки** (ADR-034: номер — ПДн, сообщения в
+    мессенджере CRM не сотрёт); напоминание о тарифе — на `/crm/tasks`. Номер карточки в
+    `outbox.payload` не кладём (старые строки чистит `scrubOutboxCardNumbers` при старте).
+    Превью ссылок выключено в обоих каналах. `leadMessageFull()` (имя/контакт/задача для MAX) удалён.
   - Каналы независимы (миграция v7): свои `tg_*`/`max_*` колонки `sent_at`/`attempts`/
     `last_error`. Добавляя третий канал — добавляй свою тройку колонок, не переиспользуй.
   - **Ночного бэкапа в приложении нет** (ADR-017, 2026-10-04: `server/backup.js` и
@@ -224,6 +226,11 @@
   отзыв ссылок, конец доступа в ночной уборке, слияние) — `DELETE` из `client_identities` + `consents.unlinked_at` (`closeBindingConsents`, `dropBindingsWithoutAccess` в
   `entitlements.js`); слепок не удаляется, уходит с контактом. Журнал запросов Fastify — без параметров адреса и IP (`safeLogger` в `app.js`): не возвращай стандартный
   сериализатор, в адресе возврата от провайдеров `code`/`state`/`device_id`.
+- **Номер карточки в журнале действий стирается с удалением и обезличиванием контакта** (ADR-034, дополнение задания сайта 2026-12-11; обещание политики ПДн).
+  `audit()` — седьмой аргумент `contactId`: **новая запись журнала о клиенте обязана его передать**, иначе её номер переживёт удаление. Стирание — `server/audit.js`
+  (`scrubContactAudit` в транзакции удаления и в `anonymizeContact` ДО удаления связанных записей; `moveContactAudit` при слиянии): `contact_id`/`entity_id` → NULL,
+  номера в `detail` — `scrubAuditDetail` (новый идентификатор в тексте — допиши туда). Записи `pd_requests` не стираются. В лог процесса — ни номеров карточек/заявок,
+  ни `detail` (журнал платформы CRM не чистит). В уведомлениях Telegram/MAX номера карточки тоже нет (решение владельца 2026-12-13) — не возвращай.
 - **Вход клиента в кабинет через Яндекс ID** (`server/client-auth.js`, ADR-029, задание сайта 2026-11-01). Привязка — только из кабинета по
   ключу ссылки; `start`/`callback`/`exchange`/`unlink` под `/api/client/auth/yandex/`. От Яндекса храним ТОЛЬКО `id` аккаунта (`client_identities.subject` —
   ПДн: уходит с контактом при удалении и обезличивании, входит в дамп v12, переезжает при слиянии) — НЕ логин, имя, почту, токены; `code`/`state`/`ticket`/

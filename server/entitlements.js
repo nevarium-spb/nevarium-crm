@@ -652,7 +652,7 @@ export function registerEntitlementRoutes(app, deps) {
   // Клиент Free перешёл на платный тариф: живые ссылки кабинета становятся бессрочными.
   async function liftExpiryAudited(req, tx, contactId) {
     const n = await liftLinkExpiry(tx, contactId, mskToday())
-    if (n) await audit(req, 'update', 'client_links', contactId, `срок ссылок в кабинет снят (платный тариф): ${n} со сроком → без срока`, tx)
+    if (n) await audit(req, 'update', 'client_links', null, `срок ссылок в кабинет снят (платный тариф): ${n} со сроком → без срока`, tx, contactId)
   }
 
   app.get('/api/crm/contacts/:id/entitlements', async (req, reply) => {
@@ -738,7 +738,7 @@ export function registerEntitlementRoutes(app, deps) {
         .run(contactId, c.project_id, plan, row.starts_on, row.expires_on, row.period_days, row.checks_per_period, row.objects, row.stages,
           row.urgent, row.weekend, row.urgent_paid, row.weekend_paid, row.parent_report, row.paid_amount, row.note, row.ts, row.ts)
       const created = await tx.prepare('SELECT * FROM entitlements WHERE id = ?').get(info.lastInsertRowid)
-      await audit(req, 'create', 'entitlements', info.lastInsertRowid, `назначен: — → ${summaryOf(created)}`, tx)
+      await audit(req, 'create', 'entitlements', info.lastInsertRowid, `назначен: — → ${summaryOf(created)}`, tx, contactId)
       await liftExpiryAudited(req, tx, contactId)
       return info.lastInsertRowid
     })
@@ -756,7 +756,7 @@ export function registerEntitlementRoutes(app, deps) {
       const res = await fn(tx, before)
       if (res?.error) { failed = [400, res]; return }
       const after = await tx.prepare('SELECT * FROM entitlements WHERE id = ?').get(id)
-      await audit(req, res.action, 'entitlements', id, `${res.label}: ${summaryOf(before)} → ${summaryOf(after)}${res.extra ? ` (${res.extra})` : ''}`, tx)
+      await audit(req, res.action, 'entitlements', id, `${res.label}: ${summaryOf(before)} → ${summaryOf(after)}${res.extra ? ` (${res.extra})` : ''}`, tx, before.contact_id)
     })
     if (failed) return reply.code(failed[0]).send(failed[1])
     return { ok: true }
@@ -822,7 +822,7 @@ export function registerEntitlementRoutes(app, deps) {
       const marks = stages.map(() => '?').join(',')
       await tx.prepare(`UPDATE entitlements SET status = 'credited', updated_at = ? WHERE id IN (${marks})`).run(ts, ...stages.map((e) => e.id))
       await audit(req, 'create', 'entitlements', info.lastInsertRowid,
-        `переведён в пакет: stage #${stages.map((e) => e.id).join(', #')} → ${plan}, засчитано ${credit}₽, доплата ${PLANS[plan].price - credit}₽`, tx)
+        `переведён в пакет: stage #${stages.map((e) => e.id).join(', #')} → ${plan}, засчитано ${credit}₽, доплата ${PLANS[plan].price - credit}₽`, tx, contactId)
       await liftExpiryAudited(req, tx, contactId)
       result = [200, { ok: true, id: info.lastInsertRowid, credit, toPay: PLANS[plan].price - credit }]
     })
@@ -841,7 +841,7 @@ export function registerEntitlementRoutes(app, deps) {
       const expiresOn = await linkExpiryFor(tx, [contactId], mskToday())
       const info = await tx.prepare('INSERT INTO client_links (contact_id, token_hash, created_at, expires_on) VALUES (?, ?, ?, ?) RETURNING id')
         .run(contactId, hashToken(token), now(), expiresOn)
-      await audit(req, 'create', 'client_links', info.lastInsertRowid, `ссылка в кабинет выпущена: — → контакт #${contactId}, ${expiresOn ? `до ${expiresOn}` : 'без срока'}`, tx)
+      await audit(req, 'create', 'client_links', info.lastInsertRowid, `ссылка в кабинет выпущена: — → контакт #${contactId}, ${expiresOn ? `до ${expiresOn}` : 'без срока'}`, tx, contactId)
       return true
     })
     if (!ok) return reply.code(404).send({ error: 'not_found' })
@@ -858,7 +858,7 @@ export function registerEntitlementRoutes(app, deps) {
       const unlinked = (await tx.prepare('DELETE FROM client_identities WHERE contact_id = ?').run(contactId))?.changes ?? 0
       await tx.prepare('DELETE FROM oauth_states WHERE contact_id = ?').run(contactId)
       await closeBindingConsents(tx, contactId, now())
-      await audit(req, 'update', 'client_links', contactId, `ссылки в кабинет отозваны: ${count} действующих → 0${unlinked ? `; вход через Яндекс ID / VK ID отвязан: ${unlinked}` : ''}`, tx)
+      await audit(req, 'update', 'client_links', null, `ссылки в кабинет отозваны: ${count} действующих → 0${unlinked ? `; вход через Яндекс ID / VK ID отвязан: ${unlinked}` : ''}`, tx, contactId)
       return count
     })
     return { ok: true, revoked: n }
@@ -895,7 +895,8 @@ export async function runEntitlementReminders(db, { withMutation, enqueue, now, 
         text: [
           '⏰ <b>Истекает тариф клиента</b>',
           `Тариф: ${title}, до ${ru(ent.expiresOn)}`,
-          base ? `Открыть: ${base}/crm/contacts/${ent.contactId}` : 'Детали — в CRM, раздел «Задачи»',
+          // Без номера карточки (ADR-034): задача о продлении — в «Задачах», с именем клиента.
+          base ? `Открыть: ${base}/crm/tasks` : 'Детали — в CRM, раздел «Задачи»',
         ].join('\n'),
       })
       created++
@@ -919,15 +920,16 @@ export async function purgeExpiredClientLinks(db, { withMutation, now, today }) 
     const ts = now()
     for (const r of rows) {
       await tx.prepare('DELETE FROM client_links WHERE id = ?').run(r.id)
-      await tx.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(null, 'system', 'delete', 'client_links', r.id, `ссылка в кабинет Free удалена по сроку (до ${r.expires_on}), контакт #${r.contact_id}`, ts)
+      // contact_id — чья карточка (ADR-034): удаление и обезличивание контакта стирают номер в этой записи.
+      await tx.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at, contact_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(null, 'system', 'delete', 'client_links', r.id, `ссылка в кабинет Free удалена по сроку (до ${r.expires_on}), контакт #${r.contact_id}`, ts, r.contact_id)
     }
     // Доступ кончился — привязка входа уходит вместе с ним (задание сайта 2026-12-11). Если у клиента есть тариф или другая живая ссылка — остаётся.
     for (const contactId of new Set(rows.map((r) => r.contact_id))) {
       const dropped = await dropBindingsWithoutAccess(tx, contactId, today, ts)
       if (dropped) {
-        await tx.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-          .run(null, 'system', 'delete', 'client_identities', contactId, `вход через Яндекс ID / VK ID отвязан по концу доступа: ${dropped}, контакт #${contactId}`, ts)
+        await tx.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at, contact_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(null, 'system', 'delete', 'client_identities', null, `вход через Яндекс ID / VK ID отвязан по концу доступа: ${dropped}, контакт #${contactId}`, ts, contactId)
       }
     }
     return rows.length

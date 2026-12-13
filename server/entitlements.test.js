@@ -520,7 +520,7 @@ describe('152-ФЗ, дамп, напоминания', () => {
   it('экспорт → импорт сохраняет тарифы; старый дамп без них их чистит и не падает на FK', async () => {
     await seeded()
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(13)
+    expect(dump.version).toBe(14)
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)
     expect(await counts()).toEqual({ entitlements: 1, entitlement_checks: 1, client_links: 1 })
     const old = { ...dump, version: 5 }
@@ -542,7 +542,9 @@ describe('152-ФЗ, дамп, напоминания', () => {
     expect(task.title).toContain('Объект помесячно')
     expect(queued).toHaveLength(1)
     expect(queued[0].payload.text).not.toMatch(/Иван|921|555/)
-    expect(queued[0].payload.text).toContain(`/crm/contacts/${id}`)
+    // Без номера карточки (ADR-034): ссылка — на «Задачи», где задача о продлении с именем клиента.
+    expect(queued[0].payload.text).toContain('https://crm.example/crm/tasks')
+    expect(queued[0].payload.text).not.toContain('/crm/contacts')
   })
 
   it('напоминание у пакета — за 30 дней', async () => {

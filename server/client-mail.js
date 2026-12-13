@@ -148,13 +148,13 @@ export async function runClientMailQueue(db, { mailer, now, mskToday, cabinetBas
         replyTo: String(env.CLIENT_MAIL_REPLY_TO || DEFAULT_REPLY_TO).trim(),
       })
       await db.prepare('UPDATE client_emails SET sent_at = ?, last_error = ? WHERE id = ?').run(now(), '', row.id)
-      await audit(systemReq, 'send', 'client_emails', row.id, `письмо клиенту «${row.kind}»: контакт #${row.contact_id}, ${maskEmail(target.to)}`)
+      await audit(systemReq, 'send', 'client_emails', row.id, `письмо клиенту «${row.kind}»: контакт #${row.contact_id}, ${maskEmail(target.to)}`, undefined, row.contact_id)
       out.sent += 1
     } catch (err) {
       // Письмо не ушло — только что выпущенная ссылка никому не передана: гасим её.
       await db.prepare('DELETE FROM client_links WHERE id = ?').run(linkRow.lastInsertRowid)
       await db.prepare('UPDATE client_emails SET attempts = attempts + 1, last_error = ? WHERE id = ?').run(String(err?.code || err?.message || 'ошибка').slice(0, 100), row.id)
-      log?.warn?.(`client-mail: письмо #${row.id} не ушло: ${err?.code || err?.message}`)
+      log?.warn?.(`client-mail: письмо «${row.kind}» не ушло: ${err?.code || err?.message}`)
       out.failed += 1
     }
   }
