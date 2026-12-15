@@ -641,3 +641,89 @@ describe('дамп (v16)', () => {
     expect((await app.db.prepare('SELECT kind FROM client_links').get()).kind).toBe('link')
   })
 })
+
+// Снятие привязки — уничтожение идентификатора аккаунта: акт в той же транзакции (задание сайта 2026-12-15, ADR-037).
+describe('акт при снятии привязки', () => {
+  const acts = () => app.db.prepare('SELECT * FROM destruction_acts ORDER BY id').all()
+  const bindingItems = (act) => JSON.parse(act.cards).filter((c) => c.kind === 'binding')
+
+  it('клиент отвязал в кабинете: акт «отзыв согласия», исполнитель — система; в акте нет номера аккаунта', async () => {
+    const id = await vizorClient()
+    const token = await linkKey()
+    await link(token)
+    const identity = await app.db.prepare('SELECT id, created_at FROM client_identities').get()
+    expect((await post('/api/client/auth/yandex/unlink', { token })).statusCode).toBe(204)
+    const [act] = await acts()
+    expect(act).toMatchObject({ reason: 'binding_unlink', signed_at: null })
+    expect(bindingItems(act)).toEqual([expect.objectContaining({ contact_id: id, provider: 'yandex', identity_id: Number(identity.id), identity_created_at: identity.created_at })])
+    expect(JSON.parse(act.categories)).toEqual(['идентификатор аккаунта Яндекс ID / VK ID'])
+    expect(JSON.parse(act.performers)).toEqual([{ system: true }])
+    expect(JSON.stringify(act)).not.toContain(ACCOUNT_A)
+    expect(JSON.parse(act.log)).toEqual([expect.objectContaining({ by: 'system', action: 'удаление привязки входа' })])
+    // Журнал — с номером акта; повторная отвязка акта не плодит.
+    expect((await app.db.prepare("SELECT detail FROM audit_log WHERE entity = 'client_identities' AND action = 'delete'").get()).detail).toMatch(/акт № \d+$/)
+    expect((await post('/api/client/auth/yandex/unlink', { token })).statusCode).toBe(204)
+    expect(await acts()).toHaveLength(1)
+    // В акте за систему отвечает лицо из настроек; без него — подписант.
+    const view = (await crm('GET', `/api/crm/acts/${act.id}`)).json().item
+    expect(view.performers).toEqual([expect.objectContaining({ kind: 'system' })])
+    expect(view.items[0].label).toMatch(new RegExp(`^привязка Яндекс ID к карточке № ${id} от `))
+  })
+
+  it('перепривязка другого аккаунта: прежний идентификатор — с актом, новый остаётся', async () => {
+    await vizorClient()
+    const token = await linkKey()
+    await link(token, ACCOUNT_A)
+    const old = await app.db.prepare('SELECT id FROM client_identities').get()
+    expect((await link(token, ACCOUNT_B)).status).toBe('linked')
+    expect((await app.db.prepare('SELECT subject FROM client_identities').all()).map((r) => r.subject)).toEqual([ACCOUNT_B])
+    const [act] = await acts()
+    expect(act.reason).toBe('binding_relink')
+    expect(bindingItems(act).map((c) => c.identity_id)).toEqual([Number(old.id)])
+  })
+
+  it('сотрудник отозвал все ссылки: акт «прекращение доступа», исполнитель — сотрудник', async () => {
+    const id = await vizorClient()
+    await link(await linkKey())
+    expect((await crm('POST', `/api/crm/contacts/${id}/client-links/revoke-all`)).statusCode).toBe(200)
+    const [act] = await acts()
+    expect(act.reason).toBe('binding_revoke')
+    expect(JSON.parse(act.performers)).toEqual([expect.objectContaining({ uid: expect.any(Number), email: 'a@a.ru' })])
+    expect(JSON.parse(act.log)[0]).toMatchObject({ by: 'a@a.ru', action: 'удаление привязки входа' })
+    // Без привязки — акта нет.
+    expect((await crm('POST', `/api/crm/contacts/${id}/client-links/revoke-all`)).statusCode).toBe(200)
+    expect(await acts()).toHaveLength(1)
+  })
+
+  it('конец доступа (ночная уборка): акт «достижение цели», один на сутки', async () => {
+    const mutation = (fn) => withTransaction(app.db.pool, fn)
+    await vizorClient('Первый', PHONE)
+    await link(await linkKey(PHONE), ACCOUNT_A)
+    await vizorClient('Второй', PHONE2)
+    await link(await linkKey(PHONE2), ACCOUNT_B)
+    await app.db.prepare("UPDATE client_links SET expires_on = '2000-01-01' WHERE kind = 'link'").run()
+    await purgeExpiredClientLinks(app.db, { withMutation: mutation, now, today: mskToday() })
+    const list = await acts()
+    expect(list).toHaveLength(1)
+    expect(list[0].reason).toBe('binding_expired')
+    expect(bindingItems(list[0])).toHaveLength(2)
+    expect(JSON.parse(list[0].log)).toHaveLength(2)
+    // Текст в акте — без номера карточки (номер — в строке акта).
+    expect(list[0].log).not.toMatch(/контакт #/)
+  })
+
+  it('слияние: лишняя привязка того же сервиса у присоединяемой карточки — с актом', async () => {
+    const keep = await vizorClient('Основной', PHONE)
+    const projectId = (await app.db.prepare("SELECT id FROM projects WHERE slug = 'nevarium-vizor'").get()).id
+    const drop = (await crm('POST', '/api/crm/contacts', { name: 'Дубль', phone: PHONE, project_id: projectId })).json().item.id
+    const ins = 'INSERT INTO client_identities (contact_id, provider, subject, created_at) VALUES (?, ?, ?, ?)'
+    await app.db.prepare(ins).run(keep, 'yandex', ACCOUNT_A, now())
+    await app.db.prepare(ins).run(drop, 'yandex', ACCOUNT_B, now())
+    const res = await crm('POST', `/api/crm/contacts/${keep}/merge`, { from_id: drop })
+    expect(res.statusCode, res.body).toBe(200)
+    expect(await app.db.prepare('SELECT contact_id, subject FROM client_identities').all()).toEqual([{ contact_id: keep, subject: ACCOUNT_A }])
+    const [act] = await acts()
+    expect(act.reason).toBe('binding_merge')
+    expect(bindingItems(act)).toEqual([expect.objectContaining({ contact_id: drop, provider: 'yandex' })])
+  })
+})

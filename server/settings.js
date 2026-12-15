@@ -8,6 +8,8 @@
 //   free_link_days                        — срок личной ссылки кабинета Free, дней
 //   act.operator / act.address            — оператор ПДн и его адрес для акта об уничтожении (ADR-036; приказ РКН № 179, п. 3)
 //   act.signer_name / act.signer_position — ФИО и должность того, кто подписывает акт (заполняет владелец, не код)
+//   act.processor                         — лицо, обрабатывающее ПДн по поручению: наименование, адрес (п. 3 «б»; ADR-037)
+//   act.auto_name / act.auto_position     — ответственный за автоматическое удаление (п. 3 «г»; пусто — подписант)
 
 import { PLANS } from './shared/plans.js'
 
@@ -30,10 +32,16 @@ export const DEFAULTS = {
   'act.address': '',
   'act.signer_name': '',
   'act.signer_position': '',
+  'act.processor': '',
+  'act.auto_name': '',
+  'act.auto_position': '',
 }
 
 /** Поля акта: ключ настройки → имя в API. Строки до ACT_TEXT_MAX символов, без переводов строк. */
-export const ACT_FIELDS = { operator: 'act.operator', address: 'act.address', signerName: 'act.signer_name', signerPosition: 'act.signer_position' }
+export const ACT_FIELDS = {
+  operator: 'act.operator', address: 'act.address', signerName: 'act.signer_name', signerPosition: 'act.signer_position',
+  processor: 'act.processor', autoName: 'act.auto_name', autoPosition: 'act.auto_position',
+}
 export const ACT_TEXT_MAX = 300
 
 const RANGES = { reminder_days: [1, 365], free_link_days: [1, 90] }

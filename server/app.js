@@ -7,11 +7,12 @@ import { DEFAULT_PROJECT_ID, DUMP_TABLES, DUMP_VERSION, PD_REQUEST_KINDS, WINBAC
 import { withTransaction, resyncIdentitySequence, lockTablesForRestore, maintenanceBarrier, tryClaimIdempotencyKey } from './db-adapter.js'
 import { hashPassword, verifyPassword, fakeVerifyDelay, verifyOrFake, signToken, verifyToken, reserveVerify, loginSucceeded, sleep, admitLoginRequest, releaseLoginRequest, SESSION_TTL_DAYS, MIN_PASSWORD_LENGTH, MIN_ADMIN_PASSWORD_LENGTH } from './auth.js'
 import { enqueue } from './telegram.js'
-import { registerNvizorRoutes, registerNvizorAdminRoutes, deleteNvizorFreeReportsForPhone } from './nvizor.js'
-import { registerEntitlementRoutes, deleteEntitlementsForContact } from './entitlements.js'
+import { registerNvizorRoutes, registerNvizorAdminRoutes, deleteNvizorFreeReportsForPhone, nvizorPhoneKey } from './nvizor.js'
+import { registerEntitlementRoutes, deleteEntitlementsForContact, closeBindingConsents } from './entitlements.js'
 import { loadSettings } from './settings.js'
 import { collectErasureFacts, recordErasure, appendActLog, actView, signAct, backupActs, restoreActsFromStorage, backfillActs,
-  expireActsAndRequests, ensureSignTasks, ACT_SIGN_METHODS } from './acts.js'
+  expireActsAndRequests, ensureSignTasks, ACT_SIGN_METHODS, performerOf, actLogEntry, destroyBindings, destroyFreeRecord, loadActUsers,
+  FREE_KEEP_YEARS, PROVIDER_TITLES, freeRecordDate } from './acts.js'
 import { registerYandexAuth, registerVkAuth } from './client-auth.js'
 import { createMailer } from './mailer.js'
 import { registerAccountRoutes, recordLogin } from './account.js'
@@ -679,7 +680,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     }
   }
 
-  registerNvizorAdminRoutes(app, { db, withMutation, audit })
+  registerNvizorAdminRoutes(app, { db, withMutation, audit, now, mskToday })
 
   // Учётная запись и настройки администратора (ADR-020): профиль, смена email/пароля,
   // восстановление пароля по почте, «выйти везде», история входов, настройки CRM.
@@ -1221,8 +1222,15 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
           await audit(req, 'update', name, id, undefined, tx, name === 'contacts' ? id : (data.contact_id ?? locked.contact_id ?? null))
           if (!changed) return
           if (data.stage === LOST_STAGE) {
-            const seqId = await startWinback(id, req.user.id, req.body?.lostReason, tx)
-            if (seqId) winback = { started: true, tasks: WINBACK_STEPS.length }
+            // «Клиент сказал, что задача не актуальна, или просил не связываться» (задание сайта 2026-12-15) — серию не
+            // заводим: уточнять уже нечего, а звонить после такого ответа — против воли клиента.
+            if (req.body?.noContact === true) {
+              await audit(req, 'winback_skip', 'deals', id, 'серия «вернуть клиента» не запущена: задача не актуальна или клиент просил не связываться', tx, locked.contact_id ?? null)
+              winback = { skipped: true }
+            } else {
+              const seqId = await startWinback(id, req.user.id, req.body?.lostReason, tx)
+              if (seqId) winback = { started: true, tasks: WINBACK_STEPS.length }
+            }
           } else if (locked.stage === LOST_STAGE) {
             const removed = await cancelWinback(id, tx)
             if (removed) winback = { cancelled: true, tasks: removed }
@@ -1297,6 +1305,29 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       return { ok: true }
     })
   }
+
+  // Задача серии «вернуть клиента»: клиент ответил, что задача не актуальна или просил не связываться (задание сайта
+  // 2026-12-15). Эта задача закрывается как выполненная (уточнение состоялось), остальные открытые задачи серии удаляются,
+  // серия — 'declined'. Повторно серию по этой сделке не запустит ничто, кроме нового перевода в «Проиграно».
+  app.post('/api/crm/tasks/:id/winback-decline', async (req, reply) => {
+    const id = Number(req.params.id)
+    if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_id' })
+    let out = null
+    await withMutation(async (tx) => {
+      const t = await tx.prepare('SELECT id, contact_id, done, winback_sequence_id FROM tasks WHERE id = ? FOR UPDATE').get(id)
+      if (!t) { out = { code: 404, body: { error: 'not_found' } }; return }
+      if (!t.winback_sequence_id) { out = { code: 400, body: { error: 'not_winback' } }; return }
+      const seq = await tx.prepare('SELECT id, status FROM winback_sequences WHERE id = ? FOR UPDATE').get(t.winback_sequence_id)
+      if (!seq || seq.status !== 'active') { out = { code: 409, body: { error: 'not_active' } }; return }
+      const ts = now()
+      if (!Number(t.done)) await tx.prepare('UPDATE tasks SET done = 1, done_at = ?, updated_at = ? WHERE id = ?').run(ts, ts, t.id)
+      const del = await tx.prepare('DELETE FROM tasks WHERE winback_sequence_id = ? AND done = 0 AND id <> ?').run(seq.id, t.id)
+      await tx.prepare("UPDATE winback_sequences SET status = 'declined', finished_at = ? WHERE id = ?").run(ts, seq.id)
+      await audit(req, 'winback_decline', 'tasks', t.id, `серия «вернуть клиента» остановлена: задача не актуальна или клиент просил не связываться; снято задач: ${del.changes}`, tx, t.contact_id ?? null)
+      out = { code: 200, body: { ok: true, removed: del.changes } }
+    })
+    return reply.code(out.code).send(out.body)
+  })
 
   app.get('/api/crm/contacts/:id', async (req, reply) => {
     const id = Number(req.params.id)
@@ -1777,7 +1808,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
 
   // ---------- пользователи (admin) ----------
   app.get('/api/crm/users', async (req) =>
-    ({ items: await db.prepare('SELECT id, name, email, role, created_at FROM users').all() }))
+    ({ items: await db.prepare('SELECT id, name, email, role, full_name, position, created_at FROM users').all() }))
 
   app.post('/api/crm/users', async (req, reply) => {
     if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
@@ -1805,7 +1836,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // решает, что пароль сброшен или имя сменилось, хотя на деле ничего не произошло.
     const existing = await db.prepare('SELECT id, role FROM users WHERE id = ?').get(id)
     if (!existing) return reply.code(404).send({ error: 'not_found' })
-    const { password, name } = req.body ?? {}
+    const { password, name, fullName, position } = req.body ?? {}
     if (password) {
       // Валидация — ДО любой записи. Раньше имя уже уходило в UPDATE, а невалидный
       // пароль возвращал 400 уже после этого: ответ «ничего не сохранено», а на
@@ -1820,6 +1851,9 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       if (typeof password !== 'string' || password.length < minLen) return reply.code(400).send({ error: 'bad_input' })
     }
     if (name) await db.prepare('UPDATE users SET name = ? WHERE id = ?').run(trim(name, 100), id)
+    // ФИО и должность сотрудника для актов об уничтожении ПДн (ADR-037) — админ может заполнить за сотрудника.
+    if (typeof fullName === 'string') await db.prepare('UPDATE users SET full_name = ? WHERE id = ?').run(trim(fullName, 200).replace(/\s+/g, ' '), id)
+    if (typeof position === 'string') await db.prepare('UPDATE users SET position = ? WHERE id = ?').run(trim(position, 200).replace(/\s+/g, ' '), id)
     if (password) {
       // смена пароля инвалидирует все сессии пользователя
       await db.prepare('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?').run(await hashPassword(password), id)
@@ -2030,14 +2064,14 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       // создания в акте — по ним CRM узнаёт эту карточку, если её вернёт восстановление базы (replayErasures).
       const counted = deals.filter((d) => !Number(d.demo)).length
       const actId = await recordErasure(tx, {
-        reason, actDate: mskToday(), pdRequest, ts, facts,
-        card: { id: c.id, created_at: c.created_at, deals: counted, files: facts.files },
+        reason, actDate: mskToday(), pdRequest, ts, facts, performer: performerOf(req),
+        card: { id: c.id, created_at: c.created_at, deals: counted, files: facts.files, erased_at: ts },
         destroyedBy: req.user?.id ? (req.user.name ? `${req.user.name} (${req.user.email})` : req.user.email) : 'CRM (автоматически)',
       })
       // Без номера карточки (ADR-034): что сделано и когда. Чей запрос исполнен — в самом запросе (pd_requests) и в акте.
       const text = `${detail}; сделок в сводку: ${counted}; акт № ${actId}`
       const entry = await audit(req, 'delete', 'contacts', null, text, tx)
-      await appendActLog(tx, actId, { at: entry?.at || ts, by: req.user?.email || 'system', action: 'удаление карточки клиента', detail: text }, ts)
+      await appendActLog(tx, actId, actLogEntry(req, 'удаление карточки клиента', text, entry?.at || ts), ts)
       return { id: c.id, deals: deals.length, actId }
     }
     return parentTx ? run(parentTx) : withMutation(run)
@@ -2137,6 +2171,16 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         if (r) expired++
       }
     }
+    // Записи NVizor Free без карточки клиента (задание сайта 2026-12-15, ADR-037): 3 года после выдачи отчёта (дата — меньшая из
+    // «выдан» от приложения и времени записи в CRM: дата из будущего срок не продлевает). Запись с карточкой (тот же телефон)
+    // уходит вместе с карточкой. Каждая — своей транзакцией с перепроверкой под блокировкой, с актом.
+    let freeExpired = 0
+    try {
+      freeExpired = await expireFreeRecords(today)
+    } catch (err) {
+      failed++
+      app.log?.error?.({ code: err.code }, 'retention: nvizor free records cleanup failed')
+    }
     // Акты и запросы ПДн старше 3 лет (ADR-036): акт — с даты уничтожения, запрос — с даты удаления данных или ответа.
     let acts = 0
     let requests = 0
@@ -2146,8 +2190,41 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       failed++
       app.log?.error?.({ code: err.code }, 'retention: acts and requests cleanup failed')
     }
-    if (anonymized || expired || failed || acts || requests) app.log?.info?.({ anonymized, expired, failed, acts, requests }, 'retention sweep')
-    return { anonymized, expired, failed, acts, requests }
+    if (anonymized || expired || freeExpired || failed || acts || requests) app.log?.info?.({ anonymized, expired, freeExpired, failed, acts, requests }, 'retention sweep')
+    return { anonymized, expired, freeExpired, failed, acts, requests }
+  }
+
+  /** Ключи телефонов всех карточек (кроме обезличенных): запись NVizor Free с таким ключом живёт вместе с карточкой. */
+  async function contactPhoneKeys(q) {
+    const keys = new Set()
+    for (const r of await q.prepare("SELECT phone FROM contacts WHERE phone <> '' AND anonymized_at IS NULL").all()) {
+      const k = nvizorPhoneKey(r.phone)
+      if (k) keys.add(k)
+    }
+    return keys
+  }
+
+  /** Срок записей NVizor Free без карточки (FREE_KEEP_YEARS после выдачи отчёта). Возвращает число удалённых. */
+  async function expireFreeRecords(today) {
+    const cutoff = `${Number(today.slice(0, 4)) - FREE_KEEP_YEARS}${today.slice(4, 10)}`
+    const keys = await contactPhoneKeys(db)
+    const due = (await db.prepare('SELECT id, phone_key, used_at, created_at FROM nvizor_free_reports ORDER BY id').all())
+      .filter((r) => freeRecordDate(r) < cutoff && !(r.phone_key && keys.has(r.phone_key)))
+    let n = 0
+    for (const { id } of due) {
+      await withMutation(async (tx) => {
+        const row = await tx.prepare('SELECT * FROM nvizor_free_reports WHERE id = ? FOR UPDATE').get(id)
+        if (!row || freeRecordDate(row) >= cutoff) return
+        if (row.phone_key && (await contactPhoneKeys(tx)).has(row.phone_key)) return
+        const ts = now()
+        const actId = await destroyFreeRecord(tx, { row, reason: 'free_retention', ts, actDate: mskToday() })
+        const text = `удаление записи NVizor Free по сроку хранения: ${FREE_KEEP_YEARS} года после выдачи отчёта; акт № ${actId}`
+        const entry = await audit(SYSTEM_REQ, 'delete', 'nvizor_free_reports', null, text, tx)
+        await appendActLog(tx, actId, actLogEntry(SYSTEM_REQ, 'удаление записи NVizor Free', text, entry?.at || ts), ts)
+        n++
+      })
+    }
+    return n
   }
   app.decorate('runRetentionSweep', runRetentionSweep)
   app.decorate('lastActivity', lastActivity)
@@ -2163,7 +2240,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
   async function replayErasures() {
     const acts = await db.prepare('SELECT id, cards, pd_request_id, pd_request_created_at, created_at FROM destruction_acts ORDER BY id').all()
     const cards = new Map()
-    for (const a of acts) for (const c of parseCards(a.cards)) if (Number.isInteger(c?.id) && c.created_at) cards.set(c.id, c.created_at)
+    for (const a of acts) for (const c of parseCards(a.cards)) if (!c?.kind && Number.isInteger(c?.id) && c.created_at) cards.set(c.id, c.created_at)
     let contacts = 0
     let requests = 0
     let failed = 0
@@ -2197,9 +2274,46 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         requests++
       })
     }
+    // Привязки входа и записи NVizor Free из актов (ADR-037): та же строка (номер И время создания) вернулась — удаляем снова.
+    let bindings = 0
+    let free = 0
+    for (const a of acts) {
+      for (const c of parseCards(a.cards)) {
+        try {
+          if (c?.kind === 'binding' && Number.isInteger(c.identity_id) && c.identity_created_at) {
+            await withMutation(async (tx) => {
+              const r = await tx.prepare('SELECT id, contact_id, created_at FROM client_identities WHERE id = ? FOR UPDATE').get(c.identity_id)
+              if (!r || r.created_at !== c.identity_created_at) return
+              const ts = now()
+              const res = await destroyBindings(tx, { contactId: r.contact_id, ids: [Number(r.id)], reason: 'restore', ts, actDate: mskToday() })
+              if (!res.removed) return
+              await closeBindingConsents(tx, r.contact_id, ts)
+              const text = `повторное удаление привязки входа после восстановления базы из копии; акт № ${res.actId}`
+              const entry = await audit(SYSTEM_REQ, 'delete', 'client_identities', null, text, tx, r.contact_id)
+              await appendActLog(tx, res.actId, actLogEntry(SYSTEM_REQ, 'удаление привязки входа', text, entry?.at || ts), ts)
+              bindings++
+            })
+          } else if (c?.kind === 'free' && Number.isInteger(c.id) && c.created_at) {
+            await withMutation(async (tx) => {
+              const row = await tx.prepare('SELECT * FROM nvizor_free_reports WHERE id = ? FOR UPDATE').get(c.id)
+              if (!row || row.created_at !== c.created_at) return
+              const ts = now()
+              const actId = await destroyFreeRecord(tx, { row, reason: 'restore', ts, actDate: mskToday() })
+              const text = `повторное удаление записи NVizor Free после восстановления базы из копии; акт № ${actId}`
+              const entry = await audit(SYSTEM_REQ, 'delete', 'nvizor_free_reports', null, text, tx)
+              await appendActLog(tx, actId, actLogEntry(SYSTEM_REQ, 'удаление записи NVizor Free', text, entry?.at || ts), ts)
+              free++
+            })
+          }
+        } catch (err) {
+          failed++
+          app.log?.error?.({ code: err.code }, 'replay erase failed')
+        }
+      }
+    }
     await withMutation((tx) => ensureSignTasks(tx, now()))
-    if (contacts || requests || failed) app.log?.info?.({ contacts, requests, failed }, 'erasures replayed')
-    return { contacts, requests, failed }
+    if (contacts || requests || bindings || free || failed) app.log?.info?.({ contacts, requests, bindings, free, failed }, 'erasures replayed')
+    return { contacts, requests, bindings, free, failed }
   }
   app.decorate('replayErasures', replayErasures)
 
@@ -2220,11 +2334,12 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
   app.get('/api/crm/acts', async (req, reply) => {
     if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
     const settings = await loadSettings(db)
+    const users = await loadActUsers(db)
     const rows = await db.prepare('SELECT * FROM destruction_acts ORDER BY id DESC LIMIT 500').all()
     return {
-      items: rows.map((r) => actView(r, settings)),
+      items: rows.map((r) => actView(r, settings, users)),
       signMethods: ACT_SIGN_METHODS,
-      signerReady: Boolean(settings['act.operator'] && settings['act.address'] && settings['act.signer_name'] && settings['act.signer_position']),
+      signerReady: Boolean(settings['act.operator'] && settings['act.address'] && settings['act.processor'] && settings['act.signer_name'] && settings['act.signer_position']),
       storage: Boolean(s3?.configured),
     }
   })
@@ -2235,7 +2350,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_id' })
     const row = await db.prepare('SELECT * FROM destruction_acts WHERE id = ?').get(id)
     if (!row) return reply.code(404).send({ error: 'not_found' })
-    return { item: actView(row, await loadSettings(db)) }
+    return { item: actView(row, await loadSettings(db), await loadActUsers(db)), signMethods: ACT_SIGN_METHODS }
   })
 
   app.post('/api/crm/acts/:id/sign', async (req, reply) => {
@@ -2621,7 +2736,14 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       // Слепок согласия снятой привязки переезжает вместе с остальными согласиями, но с отметкой конца (задание сайта 2026-12-11).
       await tx.prepare(`UPDATE consents SET unlinked_at = ? WHERE contact_id = ? AND provider <> '' AND unlinked_at IS NULL
         AND provider IN (SELECT provider FROM client_identities WHERE contact_id = ?)`).run(ts, dropId, keepId)
-      await tx.prepare('DELETE FROM client_identities WHERE contact_id = ? AND provider IN (SELECT provider FROM client_identities WHERE contact_id = ?)').run(dropId, keepId)
+      // Снятая привязка — уничтожение идентификатора аккаунта: с актом (ADR-037).
+      for (const { provider } of await tx.prepare('SELECT DISTINCT provider FROM client_identities WHERE contact_id = ?').all(keepId)) {
+        const res = await destroyBindings(tx, { contactId: dropId, provider, reason: 'binding_merge', req, ts, actDate: mskToday() })
+        if (!res.removed) continue
+        const text = `привязка ${PROVIDER_TITLES[provider] || provider} присоединяемой карточки снята при слиянии (у основной есть своя); акт № ${res.actId}`
+        const entry = await audit(req, 'delete', 'client_identities', null, text, tx, keepId)
+        await appendActLog(tx, res.actId, actLogEntry(req, 'удаление привязки входа', text, entry?.at || ts), ts)
+      }
       for (const table of MERGE_TABLES) {
         const res = await tx.prepare(`UPDATE ${table} SET contact_id = ? WHERE contact_id = ?`).run(keepId, dropId)
         if (res?.changes) moved[table] = res.changes

@@ -26,11 +26,10 @@ export default function ActPage({ user }) {
   const isAdmin = user?.role === 'admin'
 
   const load = useCallback(() => {
-    api(`/crm/acts/${id}`).then((r) => setAct(r.item)).catch((err) => {
+    api(`/crm/acts/${id}`).then((r) => { setAct(r.item); setMethods(r.signMethods || {}) }).catch((err) => {
       if (err.status === 404) setMissing(true)
       else apiErrorToast(err)
     })
-    api('/crm/acts').then((r) => setMethods(r.signMethods || {})).catch(() => {})
   }, [id])
   useEffect(() => { if (isAdmin) load() }, [load, isAdmin])
 
@@ -39,7 +38,10 @@ export default function ActPage({ user }) {
   if (!act) return <div className="tile"><div className="skeleton" /><div className="skeleton" style={{ width: '60%' }} /></div>
 
   const signer = act.signer || {}
-  const signerReady = Boolean(signer.operator && signer.address && signer.name && signer.position)
+  // Готовность считает сервер (acts.js, readiness): реквизиты, лицо по поручению, ФИО и должность всех, кто удалял.
+  const signerReady = Boolean(act.ready)
+  const performers = act.performers || []
+  const unnamed = performers.filter((p) => p.missing)
 
   const sign = async (method) => {
     if (!window.confirm(`Отметить акт № ${act.id} подписанным ${methods[method]}?\n\nСначала подпишите сам документ. Отметку снять будет нельзя.`)) return
@@ -49,13 +51,19 @@ export default function ActPage({ user }) {
       toast('Акт отмечен подписанным, задача закрыта')
       load()
     } catch (err) {
-      if (err.data?.error === 'signer_required') toast('Заполните реквизиты оператора и подписанта в «Настройках»', 'error')
+      if (err.data?.error === 'signer_required') toast('Заполните реквизиты оператора, лица по поручению и подписанта в «Настройках»', 'error')
+      else if (err.data?.error === 'performer_required') toast('Не заполнены ФИО и должность того, кто удалял данные', 'error')
       else if (err.data?.error === 'already_signed') { toast('Акт уже отмечен подписанным', 'error'); load() }
       else apiErrorToast(err)
     } finally { setBusy(false) }
   }
 
-  const cards = act.cards || []
+  const items = act.items || []
+  const kinds = new Set((act.cards || []).map((c) => c?.kind || 'card'))
+  const subjectText = act.subject || (!items.length ? '—'
+    : kinds.size === 1 && kinds.has('free') ? 'Клиенты приложения NVizor (тариф Free): номера записей — в таблице ниже; имена и телефоны удалены вместе с записями'
+    : kinds.size === 1 && kinds.has('binding') ? 'Клиенты — владельцы карточек CRM, номера карточек — в таблице ниже'
+    : 'Клиенты, номера карточек CRM — в таблице ниже (имена и контакты удалены вместе с карточками)')
   return (
     <>
       <div className="crm-head no-print">
@@ -74,10 +82,17 @@ export default function ActPage({ user }) {
         </div>
       </div>
 
-      {!signerReady && (
+      {!signerReady && act.missing === 'signer_required' && (
         <div className="field-error no-print" role="alert" style={{ marginBottom: 12 }}>
-          В акте нет реквизитов оператора и подписанта. Заполните их в <Link to="/crm/settings">«Настройках»</Link> → «Акты об уничтожении
-          персональных данных» — без них акт нельзя распечатать и отметить подписанным.
+          В акте нет реквизитов оператора, лица по поручению или подписанта. Заполните их в <Link to="/crm/settings">«Настройках»</Link> →
+          «Акты об уничтожении персональных данных» — без них акт нельзя распечатать и отметить подписанным.
+        </div>
+      )}
+      {!signerReady && act.missing === 'performer_required' && (
+        <div className="field-error no-print" role="alert" style={{ marginBottom: 12 }}>
+          Не заполнены ФИО и должность того, кто удалял данные:{' '}
+          {unnamed.map((p) => (p.kind === 'system' ? 'ответственный за автоматическое удаление («Настройки»)' : `${p.staff || 'сотрудник'} (его профиль: «Настройки» → «Мой профиль»)`)).join('; ')}.
+          Без них акт нельзя распечатать и отметить подписанным.
         </div>
       )}
 
@@ -89,12 +104,11 @@ export default function ActPage({ user }) {
           <dt>Оператор</dt>
           <dd>{signer.operator || '— не заполнено —'}{signer.address ? `, адрес: ${signer.address}` : ''}</dd>
 
+          <dt>Лицо, обрабатывающее персональные данные по поручению оператора</dt>
+          <dd>{signer.processor || '— не заполнено —'}</dd>
+
           <dt>Субъект персональных данных</dt>
-          <dd>
-            {act.subject || (cards.length
-              ? `Клиенты, карточки CRM № ${cards.map((c) => c.id).join(', ')} (имена и контакты удалены вместе с карточками)`
-              : '—')}
-          </dd>
+          <dd>{subjectText}</dd>
 
           <dt>Причина уничтожения</dt>
           <dd>{act.reasonText}</dd>
@@ -109,13 +123,39 @@ export default function ActPage({ user }) {
           <dd>{act.method}</dd>
 
           <dt>Дата уничтожения</dt>
-          <dd>{ruDate(act.actDate)}{cards.length > 1 ? ` (карточек: ${cards.length})` : ''}</dd>
+          <dd>{ruDate(act.actDate)}{items.length > 1 ? ` (записей: ${items.length})` : ''}</dd>
 
-          <dt>Уничтожение выполнил</dt>
-          <dd>{act.destroyedBy || '—'}</dd>
+          <dt>Уничтожение выполнил{performers.length > 1 ? 'и' : ''}</dt>
+          <dd>
+            <ul>
+              {performers.map((p, i) => (
+                <li key={i}>{p.fullName || '— ФИО не заполнено —'}, {p.position || '— должность не заполнена —'} — {p.role}</li>
+              ))}
+            </ul>
+          </dd>
 
           {act.note ? (<><dt>Примечание</dt><dd>{act.note}</dd></>) : null}
         </dl>
+
+        {items.length > 0 && (
+          <>
+            <h3 className="act-sub">Что уничтожено</h3>
+            <div className="act-log-wrap">
+              <table className="act-log act-items">
+                <thead><tr><th>Запись</th><th>Время удаления (МСК)</th><th>Категории</th></tr></thead>
+                <tbody>
+                  {items.map((it, i) => (
+                    <tr key={i}>
+                      <td>{it.label}</td>
+                      <td data-label="Удалено">{it.erasedAt || ruDate(act.actDate)}</td>
+                      <td data-label="Категории">{it.categories.length ? it.categories.join('; ') : 'см. перечень выше'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
 
         <h3 className="act-sub">Выгрузка из журнала регистрации событий CRM</h3>
         <div className="act-log-wrap">
@@ -134,11 +174,16 @@ export default function ActPage({ user }) {
           </table>
         </div>
 
-        <div className="act-sign">
-          <div>{signer.position || 'должность'}</div>
-          <div className="act-sign-line">{act.signedMethod === 'ep' ? 'подписано усиленной электронной подписью' : '_______________'}</div>
-          <div>{signer.name || 'ФИО'}</div>
-        </div>
+        {(act.signatures || []).map((s, i) => (
+          <div className="act-sign-block" key={i}>
+            <div className="act-sign-role">{s.role}</div>
+            <div className="act-sign">
+              <div>{s.position || 'должность'}</div>
+              <div className="act-sign-line">{act.signedMethod === 'ep' ? 'подписано усиленной электронной подписью' : '_______________'}</div>
+              <div>{s.fullName || 'ФИО'}</div>
+            </div>
+          </div>
+        ))}
         <div className="act-foot">Акт хранится 3 года с даты уничтожения — до {ruDate(act.keepUntil)}. Идентификатор: {act.uid}</div>
       </article>
 

@@ -15,6 +15,7 @@
 // пентеста 2026-09-10 (обход через %63rm), см. хук авторизации /api/crm/ в app.js.
 
 import crypto from 'node:crypto'
+import { appendActLog, actLogEntry, destroyFreeRecord } from './acts.js'
 
 export const NVIZOR_PREFIX = '/api/nvizor/'
 const MIN_TOKEN_LENGTH = 32
@@ -172,7 +173,7 @@ export function registerNvizorRoutes(app, { db, token, withMutation, now }) {
  * запроса даёт общий хук app.js; здесь только роль: история содержит ПДн клиентов
  * приложения, поэтому только admin, как журнал действий.
  */
-export function registerNvizorAdminRoutes(app, { db, withMutation, audit }) {
+export function registerNvizorAdminRoutes(app, { db, withMutation, audit, now = () => new Date().toISOString(), mskToday }) {
   app.get('/api/crm/nvizor-free', async (req, reply) => {
     if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
     const q = str(req.query?.q, MAX.name)
@@ -195,11 +196,15 @@ export function registerNvizorAdminRoutes(app, { db, withMutation, audit }) {
     const id = Number(req.params.id)
     if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_id' })
     const removed = await withMutation(async (tx) => {
-      const row = await tx.prepare('SELECT record_id FROM nvizor_free_reports WHERE id = ?').get(id)
+      const row = await tx.prepare('SELECT * FROM nvizor_free_reports WHERE id = ? FOR UPDATE').get(id)
       if (!row) return null
-      await tx.prepare('DELETE FROM nvizor_free_reports WHERE id = ?').run(id)
+      // Уничтожение имени, телефона, координат — с актом, в той же транзакции (задание сайта 2026-12-15, ADR-037).
+      const ts = now()
+      const actId = await destroyFreeRecord(tx, { row, reason: 'free_staff', req, ts, actDate: mskToday ? mskToday() : ts.slice(0, 10) })
       // Имя/телефон в журнал не пишем — только id записи приложения.
-      await audit(req, 'delete', 'nvizor_free_reports', id, `record ${row.record_id}`, tx)
+      const text = `record ${row.record_id}; акт № ${actId}`
+      const entry = await audit(req, 'delete', 'nvizor_free_reports', id, text, tx)
+      await appendActLog(tx, actId, actLogEntry(req, 'удаление записи NVizor Free', text, entry?.at || ts), ts)
       return row
     })
     if (!removed) return reply.code(404).send({ error: 'not_found' })

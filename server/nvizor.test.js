@@ -217,8 +217,71 @@ describe('NVizor: экран «NVizor Free» в CRM', () => {
     expect((await search({ clientPhone: '+7 921 000-00-01' })).json().records).toEqual([])
     const log = await app.db.prepare("SELECT * FROM audit_log WHERE entity = 'nvizor_free_reports'").all()
     expect(log).toHaveLength(1)
-    expect(log[0].detail).toBe('record rec-1')
+    expect(log[0].detail).toMatch(/^record rec-1; акт № \d+$/)
     expect((await app.inject({ method: 'DELETE', url: `/api/crm/nvizor-free/${id}`, headers: { cookie } })).statusCode).toBe(404)
     expect((await app.inject({ method: 'DELETE', url: '/api/crm/nvizor-free/abc', headers: { cookie } })).statusCode).toBe(400)
+  })
+
+  // Удаление записи NVizor Free — с актом; срок хранения записи без карточки — 3 года после выдачи отчёта (задание сайта 2026-12-15, ADR-037).
+  describe('NVizor Free: акты и срок хранения', () => {
+    const acts = () => app.db.prepare('SELECT * FROM destruction_acts ORDER BY id').all()
+    const records = async () => (await app.db.prepare('SELECT record_id FROM nvizor_free_reports ORDER BY id').all()).map((r) => r.record_id)
+
+    it('удаление сотрудником: акт «не нужны для целей», в акте нет имени и телефона', async () => {
+      await makeApp()
+      const cookie = await loginAs('admin', 'a@a.ru')
+      await push()
+      const [{ id }] = (await list(cookie)).json().items
+      expect((await app.inject({ method: 'DELETE', url: `/api/crm/nvizor-free/${id}`, headers: { cookie } })).statusCode).toBe(200)
+      const [act] = await acts()
+      expect(act).toMatchObject({ reason: 'free_staff', signed_at: null })
+      const [item] = JSON.parse(act.cards)
+      expect(item).toMatchObject({ kind: 'free', id, used_at: '2026-09-28' })
+      expect(JSON.parse(act.categories)).toEqual(['фамилия, имя (как указаны в обращении)', 'номер телефона', expect.stringMatching(/^сведения о бесплатной проверке NVizor Free/)])
+      expect(JSON.stringify(act)).not.toMatch(/Петров|921|59\.93/)
+      expect(JSON.parse(act.performers)).toEqual([expect.objectContaining({ email: 'a@a.ru' })])
+      const view = (await app.inject({ method: 'GET', url: `/api/crm/acts/${act.id}`, headers: { cookie } })).json().item
+      expect(view.items[0].label).toBe(`запись NVizor Free № ${id}, отчёт выдан 28.09.2026`)
+    })
+
+    it('срок: запись без карточки старше 3 лет после выдачи отчёта удаляется ночью с актом; свежая и с карточкой — остаются', async () => {
+      await makeApp()
+      await push({ recordId: 'old', usedAt: '2023-12-01T10:00:00.000Z' })
+      await push({ recordId: 'old-client', clientPhone: '+7 999 111-22-33', usedAt: '2023-12-01T10:00:00.000Z' })
+      await push({ recordId: 'fresh', clientPhone: '+7 999 222-33-44', usedAt: '2024-01-10T10:00:00.000Z' })
+      // Срок считается от меньшей даты: время записи в CRM тоже «старое» (как будто запись пришла тогда же).
+      await app.db.prepare("UPDATE nvizor_free_reports SET created_at = '2023-12-01T10:00:05.000Z' WHERE record_id IN ('old', 'old-client')").run()
+      // У второй записи есть карточка с тем же телефоном — запись живёт вместе с карточкой.
+      await app.db.prepare("INSERT INTO contacts (name, phone, project_id, created_at, updated_at) VALUES ('ТЕСТ Клиент', '+79991112233', 2, ?, ?)").run(now(), now())
+      const res = await app.runRetentionSweep({ today: '2026-12-15' })
+      expect(res.freeExpired).toBe(1)
+      expect(await records()).toEqual(['old-client', 'fresh'])
+      const [act] = await acts()
+      expect(act.reason).toBe('free_retention')
+      expect(JSON.parse(act.performers)).toEqual([{ system: true }])
+      expect((await app.db.prepare("SELECT detail, user_email FROM audit_log WHERE entity = 'nvizor_free_reports'").get())).toMatchObject({ user_email: 'system', detail: expect.stringMatching(/по сроку хранения: 3 года после выдачи отчёта; акт № \d+$/) })
+      // Дата «выдан» из будущего срок не продлевает — считается по времени записи в CRM.
+      await app.db.prepare("UPDATE nvizor_free_reports SET used_at = '2099-01-01T00:00:00.000Z', created_at = '2023-01-01T00:00:00.000Z' WHERE record_id = 'fresh'").run()
+      expect((await app.runRetentionSweep({ today: '2026-12-15' })).freeExpired).toBe(1)
+      expect(await records()).toEqual(['old-client'])
+    })
+
+    it('восстановление базы вернуло удалённую запись — удаляется снова по акту; новая запись с тем же номером — нет', async () => {
+      await makeApp()
+      const cookie = await loginAs('admin', 'a@a.ru')
+      await push()
+      const row = await app.db.prepare('SELECT * FROM nvizor_free_reports').get()
+      await app.inject({ method: 'DELETE', url: `/api/crm/nvizor-free/${row.id}`, headers: { cookie } })
+      const cols = Object.keys(row)
+      const restore = (r) => app.db.prepare(`INSERT INTO nvizor_free_reports (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...cols.map((c) => r[c]))
+      await restore(row)
+      expect((await app.replayErasures()).free).toBe(1)
+      expect(await records()).toEqual([])
+      expect((await acts()).map((a) => a.reason)).toEqual(['free_staff', 'restore'])
+      // Тот же номер, но другая запись (другое время создания) — не трогаем.
+      await restore({ ...row, created_at: '2026-12-15T00:00:00.000Z' })
+      expect((await app.replayErasures()).free).toBe(0)
+      expect(await records()).toEqual(['rec-1'])
+    })
   })
 })

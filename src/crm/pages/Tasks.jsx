@@ -32,6 +32,15 @@ export default function Tasks() {
     } catch (err) { apiErrorToast(err) }
   }
 
+  const decline = async (t) => {
+    if (!window.confirm('Клиент сказал, что задача не актуальна, или просил не связываться? Эта задача закроется, остальные напоминания серии будут сняты.')) return
+    try {
+      const res = await repo.winbackDecline(t.id)
+      toast(res?.removed ? `Серия остановлена — снято напоминаний: ${res.removed}` : 'Серия остановлена')
+      load()
+    } catch (err) { apiErrorToast(err) }
+  }
+
   const remove = async (t) => {
     if (!window.confirm(`Удалить задачу «${t.title}»?`)) return
     try {
@@ -69,6 +78,11 @@ export default function Tasks() {
             <span className={`task-due${t.due_date && t.due_date < today ? ' over' : ''}`}>
               {t.due_date ? (t.due_date < today ? `просрочено · ${fmtDate(t.due_date)}` : t.due_date === today ? 'сегодня' : fmtDate(t.due_date)) : 'без срока'}
             </span>
+            {t.winback_sequence_id ? (
+              <button className="btn task-decline" onClick={() => decline(t)} title="Клиент сказал, что задача не актуальна, или просил не связываться">
+                Не актуально / просил не связываться
+              </button>
+            ) : null}
             <button className="deal-move" style={{ position: 'static' }} onClick={() => remove(t)} aria-label="Удалить">✕</button>
           </div>
         ))}

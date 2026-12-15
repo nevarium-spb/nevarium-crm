@@ -18,12 +18,14 @@ const LOST_REASONS = ['Дорого', 'Выбрали другого', 'Отло
  */
 function LostDialog({ deal, onCancel, onConfirm }) {
   const [reason, setReason] = useState('')
+  // Клиент сам сказал «не актуально» или «не звоните» — серия уточнений не нужна (задание сайта 2026-12-15).
+  const [noContact, setNoContact] = useState(false)
   return (
     <Modal title="Отметить как проигранную" onClose={onCancel}>
       <div className="crm-form">
         <p className="lost-lead">
-          Сделка «{deal.title}» уйдёт в «Проиграно». CRM поставит три напоминания вернуться
-          к клиенту — через неделю, месяц и два.
+          Сделка «{deal.title}» уйдёт в «Проиграно». CRM поставит три напоминания уточнить у клиента,
+          актуальна ли задача, — через неделю, месяц и два. Это только уточнение, не предложение услуг.
         </p>
         <label>
           Причина отказа
@@ -33,7 +35,7 @@ function LostDialog({ deal, onCancel, onConfirm }) {
             maxLength={500}
             placeholder="Своими словами или выберите ниже"
             onChange={(e) => setReason(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && onConfirm(reason)}
+            onKeyDown={(e) => e.key === 'Enter' && onConfirm(reason, noContact)}
           />
         </label>
         <div className="lost-reasons">
@@ -43,9 +45,14 @@ function LostDialog({ deal, onCancel, onConfirm }) {
             </button>
           ))}
         </div>
+        <label className="tariff-check">
+          <input type="checkbox" checked={noContact} onChange={(e) => setNoContact(e.target.checked)} />
+          Клиент сказал, что задача не актуальна, или просил не связываться
+        </label>
+        {noContact && <div className="crm-cap">Напоминаний не будет: уточнять у клиента больше нечего.</div>}
         <div className="crm-form-actions">
           <button type="button" className="btn" onClick={onCancel}>Отмена</button>
-          <button type="button" className="btn primary" onClick={() => onConfirm(reason)}>Отметить проигранной</button>
+          <button type="button" className="btn primary" onClick={() => onConfirm(reason, noContact)}>Отметить проигранной</button>
         </div>
       </div>
     </Modal>
@@ -89,7 +96,7 @@ export default function Deals() {
   const contactById = useMemo(() => new Map(contacts.map((c) => [c.id, c.name])), [contacts])
   const contactName = (id) => contactById.get(id) || '—'
 
-  const move = async (deal, stage, lostReason) => {
+  const move = async (deal, stage, lostReason, noContact = false) => {
     setMenuFor(null)
     if (deal.stage === stage) return
     // «Проиграно» запускает двухмесячную воронку возврата, поэтому спрашиваем причину —
@@ -101,8 +108,9 @@ export default function Deals() {
     const prev = deals
     setDeals((ds) => ds.map((d) => (d.id === deal.id ? { ...d, stage } : d)))
     try {
-      const res = await repo.update('deals', deal.id, { stage, lostReason, expectedUpdatedAt: deal.updated_at })
-      if (res?.winback?.started) toast(`Запланировано ${res.winback.tasks} напоминания вернуться к клиенту`)
+      const res = await repo.update('deals', deal.id, { stage, lostReason, ...(noContact ? { noContact: true } : {}), expectedUpdatedAt: deal.updated_at })
+      if (res?.winback?.started) toast(`Запланировано ${res.winback.tasks} напоминания уточнить, актуальна ли задача`)
+      if (res?.winback?.skipped) toast('Сделка проиграна — напоминаний не будет')
       if (res?.winback?.cancelled) toast('Сделка в работе — напоминания о возврате сняты')
       load()
     } catch (err) {
@@ -213,10 +221,10 @@ export default function Deals() {
         <LostDialog
           deal={lostFor.deal}
           onCancel={() => setLostFor(null)}
-          onConfirm={(reason) => {
+          onConfirm={(reason, noContact) => {
             const { deal, stage } = lostFor
             setLostFor(null)
-            move(deal, stage, reason)
+            move(deal, stage, reason, noContact)
           }}
         />
       )}

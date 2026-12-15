@@ -11,6 +11,13 @@
 // базы не должно ни стереть их, ни вернуть удалённое (по актам CRM удаляет вернувшиеся карточки снова — replay в app.js).
 // Копия каждого акта — в хранилище S3 (acts/<uid>.json): после восстановления базы из бэкапа Timeweb акты возвращаются
 // из копий (restoreActsFromStorage), и удаления повторяются.
+//
+// Задание сайта 2026-12-15 (ADR-037): акт — при ЛЮБОМ уничтожении по ст. 21 152-ФЗ, не только карточки: снятие привязки
+// Яндекс ID / VK ID (отвязка клиентом, отзыв ссылок сотрудником, конец доступа, слияние дублей) и удаление записи NVizor Free
+// (сотрудником и по сроку). Единица акта (cards[]) — карточка, привязка или запись NVizor (поле kind); записывает её
+// recordDestruction. «Уничтожение выполнил» — ФИО и должность (п. 3 «г»): сотрудник — из его профиля, автоматическое
+// удаление — ответственный из настроек; лицо, обрабатывающее данные по поручению (п. 3 «б»), — из настроек. При подписи
+// весь текст акта (причина, способ, лица) сохраняется снимком: правка кода не меняет подписанный акт.
 
 import crypto from 'node:crypto'
 import { addWorkdays } from './db.js'
@@ -25,20 +32,48 @@ export const ACT_REASONS = {
   request_stop: 'отзыв субъектом персональных данных согласия на обработку (требование прекратить обработку)',
   retention: 'истечение срока хранения: 3 года после последнего обращения клиента',
   staff: 'персональные данные не нужны для целей обработки (карточка удалена сотрудником: ошибочная, тестовая или спам-заявка)',
-  legacy: 'исполнение ранее полученных требований: удаление карточек, обезличенных до перехода на удаление',
+  // Обезличивание до ADR-035 было только ручным (запрос ПДн или кнопка в карточке, в журнале — «исполнение запроса субъекта
+  // ПДн»); автоматического обезличивания по сроку не было никогда (проверено по коду a633695^, задание сайта 2026-12-15).
+  legacy: 'исполнение ранее полученных требований субъектов персональных данных: удаление карточек, обезличенных вручную до перехода '
+    + 'на удаление (автоматического обезличивания по сроку в CRM не было)',
   restore: 'повторное уничтожение после восстановления базы данных из резервной копии или выгрузки',
+  binding_unlink: 'отзыв субъектом персональных данных согласия на привязку входа через Яндекс ID / VK ID (отвязка в личном кабинете)',
+  binding_relink: 'отзыв субъектом персональных данных согласия на прежнюю привязку: клиент привязал в личном кабинете другой аккаунт '
+    + 'того же сервиса (Яндекс ID / VK ID), прежний идентификатор аккаунта не нужен',
+  binding_revoke: 'прекращение доступа клиента в личный кабинет (сотрудник отозвал все ссылки — по обращению клиента или по решению '
+    + 'оператора): привязка входа через Яндекс ID / VK ID больше не нужна для целей обработки',
+  binding_expired: 'достижение цели обработки: у клиента не осталось ни действующего тарифа, ни действующей ссылки в личный кабинет — '
+    + 'привязка входа через Яндекс ID / VK ID удалена автоматически',
+  binding_merge: 'объединение повторяющихся карточек одного клиента: лишняя привязка входа того же сервиса (Яндекс ID / VK ID) не нужна '
+    + 'для целей обработки',
+  free_staff: 'персональные данные не нужны для целей обработки (запись о бесплатной проверке NVizor Free удалена сотрудником: ошибочная '
+    + 'или тестовая запись)',
+  free_retention: 'истечение срока хранения записи о бесплатной проверке NVizor Free: 3 года после выдачи отчёта',
 }
+
+/** Срок хранения записи NVizor Free без карточки клиента — лет после выдачи отчёта (задание сайта 2026-12-15). */
+export const FREE_KEEP_YEARS = 3
 
 export const ACT_SIGN_METHODS = { ep: 'усиленной электронной подписью', paper: 'на бумаге (собственноручно)' }
 
 export const SYSTEM_CRM = 'Невариум CRM — база данных PostgreSQL (Timeweb Cloud, Россия)'
 export const SYSTEM_S3 = 'Хранилище файлов Невариум CRM — объектное хранилище S3 (Timeweb Cloud, Россия)'
 
-/** Способ уничтожения (п. 3 «ж»). */
-export const DESTRUCTION_METHOD = 'Программное удаление записей из базы данных CRM средствами СУБД (SQL DELETE) без возможности '
-  + 'восстановления средствами CRM; файлы — удаление объектов из хранилища S3 (очередь удаления CRM, в течение нескольких минут). '
-  + 'Копии в резервных копиях хостинга удаляются по истечении срока хранения копий; при восстановлении базы из копии CRM '
-  + 'по актам удаляет эти данные повторно.'
+/** Срок хранения резервных копий хостинга, дней (раздел 6 политики ПДн: «до 30 дней»). */
+export const BACKUP_KEEP_DAYS = 30
+
+/**
+ * Способ уничтожения (п. 3 «ж»): с датой, не позже которой истекут резервные копии хостинга (задание сайта 2026-12-15: по
+ * одному прочтению п. 8 ст. 3 152-ФЗ уничтожение завершено, только когда истекла последняя копия). actDate — дата акта (МСК):
+ * все удаления акта — в этот день.
+ */
+export function destructionMethod(actDate, systems = []) {
+  const files = systems.includes(SYSTEM_S3)
+  return 'Программное удаление записей из базы данных CRM средствами СУБД (SQL DELETE) без возможности восстановления средствами CRM'
+    + (files ? '; файлы — удаление объектов из хранилища S3 (очередь удаления CRM, в течение нескольких минут)' : '')
+    + `. Резервные копии хостинга хранятся до ${BACKUP_KEEP_DAYS} дней: копии с этими данными истекут не позже `
+    + `${ruDate(addDays(actDate, BACKUP_KEEP_DAYS))}; при восстановлении базы из копии CRM по актам удаляет эти данные повторно.`
+}
 
 /** Категории ПДн (п. 3 «г»): код → подпись. Порядок — порядок в акте. */
 export const ACT_CATEGORIES = {
@@ -57,10 +92,48 @@ export const ACT_CATEGORIES = {
   reports: 'отчёты о проверке (PDF)',
   free_reports: 'записи о проверках по тарифу Free приложения NVizor',
   emails: 'сведения о письмах клиенту (адрес и дата отправки)',
+  // Запись NVizor Free без карточки (задание сайта 2026-12-15): имя и телефон — общими категориями выше, остальное — здесь.
+  free_record: 'сведения о бесплатной проверке NVizor Free (обозначение объекта, координаты мест съёмки, сведения об устройствах, '
+    + 'отпечатки фотографий, дата выдачи отчёта)',
 }
+
+/** Категории записи NVizor Free: что в ней есть. */
+export function freeRecordCategories(row) {
+  const has = []
+  if (String(row?.client_name || '').trim()) has.push('name')
+  if (String(row?.phone_key || '').trim()) has.push('phone')
+  has.push('free_record')
+  return has.map((k) => ACT_CATEGORIES[k])
+}
+
+/**
+ * Дата выдачи отчёта NVizor Free для срока и акта ('YYYY-MM-DD', МСК): меньшая из «выдан» (присылает приложение) и времени
+ * записи в CRM — дата из будущего (часы ПК) срок не продлевает, неразборчивая — заменяется временем записи.
+ */
+export function freeRecordDate(row) {
+  const created = mskDate(row?.created_at)
+  const used = Date.parse(row?.used_at)
+  if (!Number.isFinite(used)) return created
+  const u = mskDate(new Date(used).toISOString())
+  return u < created ? u : created
+}
+
+/** Название сервиса входа для акта. */
+export const PROVIDER_TITLES = { yandex: 'Яндекс ID', vk: 'VK ID' }
 
 const parseList = (s) => { try { const v = JSON.parse(s || '[]'); return Array.isArray(v) ? v : [] } catch { return [] } }
 const ruDate = (iso) => { const d = String(iso || '').slice(0, 10); return d.length === 10 ? `${d.slice(8, 10)}.${d.slice(5, 7)}.${d.slice(0, 4)}` : d }
+const addDays = (ymd, n) => {
+  const ms = Date.parse(`${String(ymd).slice(0, 10)}T00:00:00Z`)
+  return Number.isFinite(ms) ? new Date(ms + n * 86400e3).toISOString().slice(0, 10) : String(ymd || '')
+}
+/** Дата и время по МСК для таблицы акта: «дд.мм.гггг чч:мм». */
+const ruDateTime = (iso) => {
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return ''
+  const s = new Date(ms + 3 * 3600e3).toISOString()
+  return `${ruDate(s)} ${s.slice(11, 16)}`
+}
 const mskDate = (iso) => {
   const ms = Date.parse(iso)
   return Number.isFinite(ms) ? new Date(ms + 3 * 3600e3).toISOString().slice(0, 10) : String(iso || '').slice(0, 10)
@@ -138,37 +211,109 @@ export async function ensureSignTasks(tx, ts) {
 
 async function insertAct(tx, a, ts) {
   const info = await tx.prepare(`INSERT INTO destruction_acts (uid, act_date, reason, pd_request_id, pd_request_created_at, subject, cards,
-    categories, systems, log, destroyed_by, note, source_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
+    categories, systems, log, destroyed_by, performers, note, source_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
     .run(a.uid || newUid(), a.act_date, a.reason, a.pd_request_id ?? null, a.pd_request_created_at ?? null, a.subject || '',
       JSON.stringify(a.cards || []), JSON.stringify(a.categories || []), JSON.stringify(a.systems || []), JSON.stringify(a.log || []),
-      a.destroyed_by || '', a.note || '', a.source_key ?? null, ts, ts)
+      a.destroyed_by || '', JSON.stringify(a.performers || []), a.note || '', a.source_key ?? null, ts, ts)
   const act = { ...a, id: info.lastInsertRowid }
   await createSignTask(tx, act, ts)
   return act.id
 }
 
 /**
- * Записать удаление карточки в акт (та же транзакция, что удаление). По запросу — новый акт; иначе — дописать в
- * неподписанный акт этого дня с той же причиной (SELECT … FOR UPDATE: два удаления подряд не теряют строки друг друга)
- * или завести новый. Возвращает номер акта. Запись журнала добавляет appendActLog — после audit(), где уже есть номер акта.
+ * Кто уничтожил (п. 3 «г»): сотрудник — { uid, email, name } (ФИО и должность — из профиля, снимок на момент удаления — на случай,
+ * если сотрудника потом удалят); система (ночная уборка, отвязка самим клиентом, повтор после восстановления) — { system: true }:
+ * в акте за неё отвечает лицо из настроек «ответственный за автоматическое удаление».
  */
-export async function recordErasure(tx, { reason, actDate, card, facts, pdRequest = null, destroyedBy, ts }) {
+export const performerOf = (req) => (req?.user?.id ? { uid: req.user.id, email: req.user.email || '', name: req.user.name || '' } : { system: true })
+const performerKey = (p) => (p?.system ? 'system' : p?.uid != null ? `u:${p.uid}` : `e:${String(p?.email || '').toLowerCase()}`)
+
+/** Запись журнала для акта (п. 5): кто — почта сотрудника или «system», uid — для ФИО и должности в акте. */
+export const actLogEntry = (req, action, detail, at) => ({ at, by: req?.user?.email || 'system', ...(req?.user?.id ? { uid: req.user.id } : {}), action, detail })
+
+/**
+ * Записать уничтожение в акт (та же транзакция, что удаление). item — единица акта: карточка { id, created_at, … },
+ * привязка { kind: 'binding', … } или запись NVizor { kind: 'free', … }; erased_at и categories — у каждой. По запросу
+ * субъекта — новый акт; иначе — дописать в неподписанный акт этого дня с той же причиной (SELECT … FOR UPDATE: два удаления
+ * подряд не теряют строки друг друга) или завести новый. Возвращает номер акта. Запись журнала добавляет appendActLog —
+ * после audit(), где уже есть номер акта.
+ */
+export async function recordDestruction(tx, { reason, actDate, item, categories, systems = [SYSTEM_CRM], pdRequest = null, performer = { system: true }, destroyedBy = '', ts }) {
+  if (!ACT_REASONS[reason]) throw new Error(`unknown act reason: ${reason}`)
+  const perf = { ...performer }
+  if (perf.uid != null) {
+    const u = await tx.prepare('SELECT full_name, position FROM users WHERE id = ?').get(perf.uid)
+    if (u?.full_name) perf.full_name = u.full_name
+    if (u?.position) perf.position = u.position
+  }
   if (pdRequest) {
     return insertAct(tx, {
       act_date: actDate, reason, pd_request_id: pdRequest.id, pd_request_created_at: pdRequest.created_at,
-      subject: pdRequest.requester || '', cards: [card], categories: facts.categories, systems: facts.systems, destroyed_by: destroyedBy,
+      subject: pdRequest.requester || '', cards: [item], categories, systems, destroyed_by: destroyedBy, performers: [perf],
     }, ts)
   }
   const open = (await tx.prepare(`SELECT * FROM destruction_acts WHERE act_date = ? AND reason = ? AND pd_request_id IS NULL
     AND signed_at IS NULL AND source_key IS NULL ORDER BY id FOR UPDATE`).all(actDate, reason)).pop()
   if (!open) {
-    return insertAct(tx, { act_date: actDate, reason, cards: [card], categories: facts.categories, systems: facts.systems, destroyed_by: destroyedBy }, ts)
+    return insertAct(tx, { act_date: actDate, reason, cards: [item], categories, systems, destroyed_by: destroyedBy, performers: [perf] }, ts)
   }
   const by = union(String(open.destroyed_by || '').split('; ').filter(Boolean), [destroyedBy].filter(Boolean))
-  await tx.prepare(`UPDATE destruction_acts SET cards = ?, categories = ?, systems = ?, destroyed_by = ?, updated_at = ?, backed_up_at = NULL WHERE id = ?`)
-    .run(JSON.stringify([...parseList(open.cards), card]), JSON.stringify(union(parseList(open.categories), facts.categories, CATEGORY_ORDER)),
-      JSON.stringify(union(parseList(open.systems), facts.systems, SYSTEM_ORDER)), by.join('; '), ts, open.id)
+  const performers = parseList(open.performers)
+  const at = performers.findIndex((p) => performerKey(p) === performerKey(perf))
+  if (at < 0) performers.push(perf)
+  else performers[at] = { ...performers[at], ...perf }
+  await tx.prepare(`UPDATE destruction_acts SET cards = ?, categories = ?, systems = ?, destroyed_by = ?, performers = ?, updated_at = ?, backed_up_at = NULL WHERE id = ?`)
+    .run(JSON.stringify([...parseList(open.cards), item]), JSON.stringify(union(parseList(open.categories), categories, CATEGORY_ORDER)),
+      JSON.stringify(union(parseList(open.systems), systems, SYSTEM_ORDER)), by.join('; '), JSON.stringify(performers), ts, open.id)
   return open.id
+}
+
+/** Удаление карточки (eraseContact в app.js) — частный случай recordDestruction. */
+export async function recordErasure(tx, { reason, actDate, card, facts, pdRequest = null, destroyedBy, performer, ts }) {
+  return recordDestruction(tx, {
+    reason, actDate, pdRequest, destroyedBy, performer, ts, categories: facts.categories, systems: facts.systems,
+    item: { ...card, erased_at: card.erased_at || ts, categories: facts.categories },
+  })
+}
+
+/**
+ * Удаление привязок входа (Яндекс ID / VK ID) карточки contactId с актом — общий путь для отвязки клиентом, отзыва ссылок,
+ * конца доступа и слияния. provider — только этот сервис (иначе все); ids — только эти строки. Возвращает число удалённых
+ * привязок и номер акта (null, если удалять было нечего). Журнал пишет вызывающий: ему нужен номер акта.
+ */
+export async function destroyBindings(tx, { contactId, provider = null, ids = null, reason, req = null, ts, actDate }) {
+  const where = ['contact_id = ?']
+  const args = [contactId]
+  if (provider) { where.push('provider = ?'); args.push(provider) }
+  let rows = await tx.prepare(`SELECT id, provider, created_at FROM client_identities WHERE ${where.join(' AND ')} ORDER BY id FOR UPDATE`).all(...args)
+  if (ids) rows = rows.filter((r) => ids.includes(Number(r.id)))
+  if (!rows.length) return { removed: 0, actId: null }
+  const contact = await tx.prepare('SELECT created_at FROM contacts WHERE id = ?').get(contactId)
+  let actId = null
+  for (const r of rows) {
+    await tx.prepare('DELETE FROM client_identities WHERE id = ?').run(r.id)
+    actId = await recordDestruction(tx, {
+      reason, actDate, ts, performer: performerOf(req), categories: [ACT_CATEGORIES.identities],
+      item: {
+        kind: 'binding', contact_id: Number(contactId), contact_created_at: contact?.created_at || null, provider: r.provider,
+        identity_id: Number(r.id), identity_created_at: r.created_at, erased_at: ts, categories: [ACT_CATEGORIES.identities],
+      },
+    })
+  }
+  return { removed: rows.length, actId }
+}
+
+/**
+ * Удаление записи NVizor Free с актом (сотрудником или по сроку). row — строка nvizor_free_reports целиком, прочитанная под
+ * блокировкой. В акте — номер записи CRM и дата выдачи отчёта, без имени и телефона. Возвращает номер акта.
+ */
+export async function destroyFreeRecord(tx, { row, reason, req = null, ts, actDate }) {
+  await tx.prepare('DELETE FROM nvizor_free_reports WHERE id = ?').run(row.id)
+  const categories = freeRecordCategories(row)
+  return recordDestruction(tx, {
+    reason, actDate, ts, performer: performerOf(req), categories,
+    item: { kind: 'free', id: Number(row.id), created_at: row.created_at, used_at: freeRecordDate(row), erased_at: ts, categories },
+  })
 }
 
 /** Выгрузка из журнала (п. 5): запись журнала об удалении — в акт. */
@@ -179,48 +324,157 @@ export async function appendActLog(tx, actId, entry, ts) {
     .run(JSON.stringify([...parseList(row.log), entry]), ts, actId)
 }
 
-/** Акт в виде для API и печати. signer — реквизиты из настроек (у подписанного — снимок на момент подписи). */
-export function actView(row, settings = {}) {
+/** Пользователи CRM для акта: id → { name, email, full_name, position }. runner — db или tx. */
+export async function loadActUsers(runner) {
+  return (await runner.prepare('SELECT id, name, email, full_name, position FROM users').all()).map((u) => ({ ...u, id: Number(u.id) }))
+}
+
+/** Реквизиты из настроек (п. 3 «а», «б» и подписант). */
+const settingsSigner = (settings) => ({
+  operator: settings['act.operator'] || '', address: settings['act.address'] || '', processor: settings['act.processor'] || '',
+  name: settings['act.signer_name'] || '', position: settings['act.signer_position'] || '',
+})
+
+/**
+ * Кто уничтожил — ФИО и должность (п. 3 «г»). Сотрудник — из профиля (users.full_name/position), если профиль пуст или
+ * сотрудника уже нет — снимок на момент удаления; система — ответственный за автоматическое удаление из настроек, а если он
+ * не указан — подписант. Акты до ADR-037 списка не несут: лица — по записям журнала в акте (почта/«system»), иначе по
+ * «удалил» прежнего формата. missing — ФИО или должность не заполнены: такой акт подписать нельзя.
+ */
+export function resolvePerformers(row, settings = {}, users = []) {
+  let list = parseList(row.performers)
+  if (!list.length) {
+    const seen = new Map()
+    for (const e of parseList(row.log)) {
+      const p = e?.uid != null ? { uid: Number(e.uid), email: e.by || '' } : e?.by === 'system' ? { system: true } : e?.by ? { email: e.by } : null
+      if (p && !seen.has(performerKey(p))) seen.set(performerKey(p), p)
+    }
+    const by = String(row.destroyed_by || '')
+    if (!seen.size && /автоматически/.test(by)) seen.set('system', { system: true })
+    if (!seen.size) for (const m of by.matchAll(/([^\s();]+@[^\s();]+)/g)) seen.set(`e:${m[1].toLowerCase()}`, { email: m[1] })
+    list = [...seen.values()]
+  }
+  const byId = new Map(users.map((u) => [Number(u.id), u]))
+  const byEmail = new Map(users.map((u) => [String(u.email || '').toLowerCase(), u]))
+  const out = []
+  const keys = new Set()
+  for (const p of list) {
+    if (p.system) {
+      if (keys.has('system')) continue
+      keys.add('system')
+      const fullName = settings['act.auto_name'] || settings['act.signer_name'] || ''
+      const position = settings['act.auto_position'] || (settings['act.auto_name'] ? '' : settings['act.signer_position']) || ''
+      out.push({ kind: 'system', fullName, position, role: 'ответственный за автоматическое удаление (удаление выполнено программой CRM по правилу)', missing: !fullName || !position })
+      continue
+    }
+    const u = (p.uid != null && byId.get(Number(p.uid))) || byEmail.get(String(p.email || '').toLowerCase()) || null
+    const key = u ? `u:${u.id}` : performerKey(p)
+    if (keys.has(key)) continue
+    keys.add(key)
+    const fullName = u?.full_name || p.full_name || ''
+    const position = u?.position || p.position || ''
+    out.push({ kind: 'user', fullName, position, role: 'сотрудник, выполнивший удаление', staff: u?.name || p.name || p.email || '', missing: !fullName || !position })
+  }
+  // Акт задним числом без записи журнала: кто удалял, не сохранилось — за удаление отвечает подписант от оператора.
+  if (!out.length) {
+    const fullName = settings['act.signer_name'] || ''
+    const position = settings['act.signer_position'] || ''
+    out.push({ kind: 'unknown', fullName, position, role: 'ответственный за обработку персональных данных (кто выполнил удаление до введения актов, не сохранилось)', missing: !fullName || !position })
+  }
+  return out
+}
+
+/** Подписи: все, кто уничтожил, и подписант от оператора; одно лицо (то же ФИО) — одна подпись. */
+function signaturesOf(performers, signer) {
+  const norm = (s) => String(s || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ')
+  const out = []
+  for (const p of performers) {
+    if (out.some((s) => s.fullName && norm(s.fullName) === norm(p.fullName))) continue
+    out.push({ fullName: p.fullName, position: p.position, role: 'Уничтожение выполнил' })
+  }
+  const same = out.find((s) => s.fullName && norm(s.fullName) === norm(signer.name))
+  if (same) same.role = 'Уничтожение выполнил; подписывает от оператора'
+  else out.push({ fullName: signer.name, position: signer.position, role: 'От оператора' })
+  return out
+}
+
+/** Строки таблицы акта: что уничтожено, когда, какие категории. Акты до ADR-037 времени и категорий по строке не несут. */
+export function actItems(cards) {
+  return cards.map((c) => {
+    let label
+    if (c?.kind === 'binding') label = `привязка ${PROVIDER_TITLES[c.provider] || c.provider} к карточке № ${c.contact_id}${c.contact_created_at ? ` от ${ruDate(c.contact_created_at)}` : ''}`
+    else if (c?.kind === 'free') label = `запись NVizor Free № ${c.id}, отчёт выдан ${ruDate(c.used_at)}`
+    else label = `карточка № ${c?.id}${c?.created_at ? ` от ${ruDate(c.created_at)}` : ''}`
+    return { label, erasedAt: c?.erased_at ? ruDateTime(c.erased_at) : '', categories: Array.isArray(c?.categories) ? c.categories : [] }
+  })
+}
+
+/**
+ * Акт в виде для API и печати. settings — реквизиты, users — пользователи CRM (loadActUsers). У подписанного — снимок на момент
+ * подписи: реквизиты, лица, причина и способ (подписанный акт не меняется с правкой кода или настроек).
+ */
+export function actView(row, settings = {}, users = []) {
   let snap = null
   try { snap = row.signer ? JSON.parse(row.signer) : null } catch { snap = null }
-  const signer = snap || {
-    operator: settings['act.operator'] || '', address: settings['act.address'] || '', name: settings['act.signer_name'] || '', position: settings['act.signer_position'] || '',
-  }
+  const signer = snap ? { processor: '', ...snap } : settingsSigner(settings)
+  const systems = parseList(row.systems)
+  const performers = snap?.performers || resolvePerformers(row, settings, users)
+  const cards = parseList(row.cards)
   return {
     id: row.id,
     uid: row.uid,
     actDate: row.act_date,
     reason: row.reason,
-    reasonText: ACT_REASONS[row.reason] || row.reason,
+    reasonText: snap?.reasonText || ACT_REASONS[row.reason] || row.reason,
     pdRequestId: row.pd_request_id,
     subject: row.subject,
-    cards: parseList(row.cards),
+    cards,
+    items: actItems(cards),
     categories: parseList(row.categories),
-    systems: parseList(row.systems),
-    method: DESTRUCTION_METHOD,
+    systems,
+    method: snap?.method || destructionMethod(row.act_date, systems),
+    backupsExpire: addDays(row.act_date, BACKUP_KEEP_DAYS),
     log: parseList(row.log),
     destroyedBy: row.destroyed_by,
+    performers,
+    signatures: snap?.signatures || signaturesOf(performers, signer),
     note: row.note,
     signedAt: row.signed_at,
     signedMethod: row.signed_method,
     signedMethodText: ACT_SIGN_METHODS[row.signed_method] || '',
     signer,
+    ready: Boolean(snap) || readiness(signer, performers) === null,
+    missing: snap ? null : readiness(signer, performers),
     backedUp: Boolean(row.backed_up_at),
     keepUntil: `${Number(String(row.act_date).slice(0, 4)) + ACT_KEEP_YEARS}${String(row.act_date).slice(4, 10)}`,
     createdAt: row.created_at,
   }
 }
 
-/** Отметить акт подписанным: снимок реквизитов, задача «Подписать» закрывается. Ошибка — строкой-кодом. */
+/** Чего не хватает для подписи: 'signer_required' (реквизиты) или 'performer_required' (ФИО/должность лица), иначе null. */
+function readiness(signer, performers) {
+  if (!signer.operator || !signer.address || !signer.processor || !signer.name || !signer.position) return 'signer_required'
+  if (performers.some((p) => p.missing)) return 'performer_required'
+  return null
+}
+
+/** Отметить акт подписанным: снимок всего текста акта, задача «Подписать» закрывается. Ошибка — строкой-кодом. */
 export async function signAct(tx, id, method, user, settings, ts) {
   if (!ACT_SIGN_METHODS[method]) return { error: 'bad_method' }
-  const signer = { operator: settings['act.operator'], address: settings['act.address'], name: settings['act.signer_name'], position: settings['act.signer_position'] }
-  if (!signer.operator || !signer.address || !signer.name || !signer.position) return { error: 'signer_required' }
+  const signer = settingsSigner(settings)
   const row = await tx.prepare('SELECT * FROM destruction_acts WHERE id = ? FOR UPDATE').get(id)
   if (!row) return { error: 'not_found' }
   if (row.signed_at) return { error: 'already_signed' }
+  const performers = resolvePerformers(row, settings, await loadActUsers(tx))
+  const missing = readiness(signer, performers)
+  if (missing) return { error: missing }
+  const systems = parseList(row.systems)
+  const snap = {
+    ...signer, performers, signatures: signaturesOf(performers, signer),
+    reasonText: ACT_REASONS[row.reason] || row.reason, method: destructionMethod(row.act_date, systems),
+  }
   await tx.prepare(`UPDATE destruction_acts SET signed_at = ?, signed_method = ?, signed_by = ?, signer = ?, updated_at = ?, backed_up_at = NULL WHERE id = ?`)
-    .run(ts, method, user.id ?? null, JSON.stringify(signer), ts, id)
+    .run(ts, method, user.id ?? null, JSON.stringify(snap), ts, id)
   await tx.prepare('UPDATE tasks SET done = 1, done_at = ?, updated_at = ? WHERE title = ? AND done = 0').run(ts, ts, signTaskTitle(row))
   return { ok: true }
 }
@@ -272,9 +526,9 @@ export async function restoreActsFromStorage({ db, s3, withMutation, now, log, r
       if (a.source_key && await tx.prepare('SELECT id FROM destruction_acts WHERE source_key = ?').get(a.source_key)) return
       const idFree = Number.isInteger(a.id) && !(await tx.prepare('SELECT id FROM destruction_acts WHERE id = ?').get(a.id))
       const cols = ['uid', 'act_date', 'reason', 'pd_request_id', 'pd_request_created_at', 'subject', 'cards', 'categories', 'systems', 'log',
-        'destroyed_by', 'note', 'source_key', 'signed_at', 'signed_method', 'signed_by', 'signer', 'created_at', 'updated_at']
+        'destroyed_by', 'performers', 'note', 'source_key', 'signed_at', 'signed_method', 'signed_by', 'signer', 'created_at', 'updated_at']
       const vals = cols.map((c) => (a[c] === undefined ? null : a[c]))
-      const defaults = { subject: '', cards: '[]', categories: '[]', systems: '[]', log: '[]', destroyed_by: '', note: '', signed_method: '', signer: '' }
+      const defaults = { subject: '', cards: '[]', categories: '[]', systems: '[]', log: '[]', destroyed_by: '', performers: '[]', note: '', signed_method: '', signer: '' }
       cols.forEach((c, i) => { if (vals[i] === null && c in defaults) vals[i] = defaults[c] })
       const all = idFree ? ['id', ...cols, 'backed_up_at'] : [...cols, 'backed_up_at']
       const info = await tx.prepare(`INSERT INTO destruction_acts (${all.join(', ')}) VALUES (${all.map(() => '?').join(', ')}) RETURNING id`)

@@ -342,12 +342,13 @@ function ActsTile({ acts }) {
     <div className="tile acts-list" style={{ marginTop: 14 }} aria-label="Акты об уничтожении персональных данных">
       <div className="tile-title"><h2>Акты об уничтожении ({items.length}{unsigned ? `, не подписано: ${unsigned}` : ''})</h2></div>
       <div className="crm-cap">
-        Акт составляется сам при каждом удалении карточки клиента: по требованию — свой на каждый запрос, по сроку хранения и
-        сотрудником — один за сутки. Подпишите его (электронной подписью или на бумаге) и отметьте подписанным. Акты хранятся 3 года.
+        Акт составляется сам при каждом уничтожении данных клиента: удалении карточки, снятии привязки Яндекс ID / VK ID, удалении записи
+        NVizor Free. По требованию — свой на каждый запрос, остальное — один акт за сутки на причину. Подпишите его (электронной подписью
+        или на бумаге) и отметьте подписанным. Акты хранятся 3 года.
       </div>
       {!acts.signerReady && (
         <div className="field-error" role="alert" style={{ marginTop: 8 }}>
-          Не заполнены реквизиты оператора и подписанта — без них акты нельзя распечатать и подписать.{' '}
+          Не заполнены реквизиты оператора, лица по поручению или подписанта — без них акты нельзя распечатать и подписать.{' '}
           <Link to="/crm/settings">Заполнить в «Настройках»</Link>
         </div>
       )}
@@ -361,7 +362,8 @@ function ActsTile({ acts }) {
             <div className="row-name">Акт № {a.id} от {ruDate(a.actDate)}</div>
             <div className="row-meta" style={{ overflowWrap: 'anywhere' }}>
               {a.reasonText}
-              {a.subject ? ` · ${a.subject}` : a.cards?.length ? ` · карточек: ${a.cards.length}` : ''}
+              {a.subject ? ` · ${a.subject}` : a.cards?.length ? ` · записей: ${a.cards.length}` : ''}
+              {!a.signedAt && a.missing === 'performer_required' ? ' · не заполнены ФИО и должность удалявшего' : ''}
             </div>
             <div className="row-meta">
               {a.signedAt ? `подписан ${a.signedMethodText} · ${ruDate(a.signedAt)}` : <b>не подписан</b>} · хранить до {ruDate(a.keepUntil)}

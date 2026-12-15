@@ -48,6 +48,8 @@ export const repo = {
   projects: () => api('/crm/projects'),
   create: (entity, data) => api(`/crm/${entity}`, { method: 'POST', body: data }),
   update: (entity, id, data) => api(`/crm/${entity}/${id}`, { method: 'PATCH', body: data }),
+  // Задача серии «вернуть клиента»: «Не актуально / просил не связываться» — снимает оставшиеся задачи серии.
+  winbackDecline: (taskId) => api(`/crm/tasks/${taskId}/winback-decline`, { method: 'POST' }),
   remove: (entity, id) => api(`/crm/${entity}/${id}`, { method: 'DELETE' }),
   contactCard: (id) => api(`/crm/contacts/${id}`),
   dashboard: ({ project } = {}) => api(`/crm/dashboard${project && project !== 'all' ? `?project=${encodeURIComponent(project)}` : ''}`),

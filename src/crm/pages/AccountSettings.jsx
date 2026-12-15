@@ -52,19 +52,26 @@ export default function AccountSettings({ user }) {
 
 function ProfileTile({ me, onChanged }) {
   const [name, setName] = useState('')
+  const [actId, setActId] = useState({ fullName: '', position: '' })
   const [email, setEmail] = useState({ newEmail: '', currentPassword: '' })
   const [pw, setPw] = useState({ currentPassword: '', newPassword: '', newPassword2: '' })
   const [show, setShow] = useState(false)
   const [busy, setBusy] = useState('')
   const [msg, setMsg] = useState({ email: '', pw: '' })
 
-  useEffect(() => { if (me) setName(me.name) }, [me])
+  useEffect(() => { if (me) { setName(me.name); setActId({ fullName: me.fullName || '', position: me.position || '' }) } }, [me])
   if (!me) return <section className="tile"><div className="skeleton" /></section>
 
   const saveName = async (e) => {
     e.preventDefault()
     setBusy('name')
     try { await api('/crm/me', { method: 'PATCH', body: { name } }); toast('Имя сохранено'); onChanged() } catch (err) { apiErrorToast(err) } finally { setBusy('') }
+  }
+
+  const saveActId = async (e) => {
+    e.preventDefault()
+    setBusy('actid')
+    try { await api('/crm/me', { method: 'PATCH', body: actId }); toast('ФИО и должность сохранены'); onChanged() } catch (err) { apiErrorToast(err) } finally { setBusy('') }
   }
 
   const changeEmail = async (e) => {
@@ -111,6 +118,19 @@ function ProfileTile({ me, onChanged }) {
       <form className="crm-form" onSubmit={saveName}>
         <label>Имя<input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} required /></label>
         <div className="crm-form-actions"><button type="submit" className="btn" disabled={busy === 'name' || name.trim() === me.name}>Сохранить имя</button></div>
+      </form>
+
+      <h3 style={{ margin: '14px 0 6px', fontSize: 14 }}>Для актов об уничтожении персональных данных</h3>
+      <div className="crm-cap">
+        В акте пишется, кто удалил данные: фамилия, имя, отчество и должность (приказ Роскомнадзора № 179). Пока они не заполнены,
+        акт с вашим удалением нельзя отметить подписанным.
+      </div>
+      <form className="crm-form" onSubmit={saveActId}>
+        <label>ФИО полностью<input value={actId.fullName} maxLength={200} placeholder="Иванов Иван Иванович" onChange={(e) => setActId({ ...actId, fullName: e.target.value })} /></label>
+        <label>Должность<input value={actId.position} maxLength={200} placeholder="менеджер" onChange={(e) => setActId({ ...actId, position: e.target.value })} /></label>
+        <div className="crm-form-actions">
+          <button type="submit" className="btn" disabled={busy === 'actid' || (actId.fullName.trim() === (me.fullName || '') && actId.position.trim() === (me.position || ''))}>Сохранить ФИО и должность</button>
+        </div>
       </form>
 
       <h3 style={{ margin: '14px 0 6px', fontSize: 14 }}>Email для входа: {me.email}</h3>
@@ -217,8 +237,11 @@ function StorageVersioning() {
 const ACT_LABELS = {
   operator: ['Оператор (как в уведомлении в Роскомнадзор)', 'ИП Иванов Иван Иванович, ИНН 000000000000'],
   address: ['Адрес оператора', 'г. Санкт-Петербург, …'],
+  processor: ['Лицо, обрабатывающее данные по поручению: наименование, адрес', 'хостинг-провайдер из договора: наименование, ИНН, адрес'],
   signerName: ['Кто подписывает акты — ФИО', 'Иванов Иван Иванович'],
   signerPosition: ['Должность подписывающего', 'индивидуальный предприниматель'],
+  autoName: ['Ответственный за автоматическое удаление — ФИО (пусто — тот, кто подписывает)', 'Иванов Иван Иванович'],
+  autoPosition: ['Должность ответственного за автоматическое удаление', 'индивидуальный предприниматель'],
 }
 
 function AdminSettingsTile({ mailAvailable }) {
@@ -279,7 +302,9 @@ function AdminSettingsTile({ mailAvailable }) {
         <h3 style={{ margin: '10px 0 2px', fontSize: 14 }}>Акты об уничтожении персональных данных</h3>
         <div className="crm-cap">
           Реквизиты попадают в каждый акт (приказ Роскомнадзора № 179). Без них акт нельзя отметить подписанным. Пишите так же, как в
-          уведомлении в Роскомнадзор.
+          уведомлении в Роскомнадзор. Лицо по поручению — тот, кто обрабатывает данные по вашему поручению (хостинг-провайдер из
+          договора); если такого лица нет, напишите «не привлекалось». Ответственный за автоматическое удаление назван в актах ночной
+          уборки и отвязки входа самим клиентом: программа — не лицо.
         </div>
         {Object.entries(ACT_LABELS).map(([key, [label, hint]]) => (
           <label key={key}>

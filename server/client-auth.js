@@ -26,6 +26,7 @@
 import crypto from 'node:crypto'
 import { normalizeConsent } from './consent.js'
 import { clientAccessFor, closeBindingConsents, hashToken, newToken, resolveClientKey } from './entitlements.js'
+import { appendActLog, destroyBindings } from './acts.js'
 
 export const STATE_TTL_MS = 10 * 60_000
 export const TICKET_TTL_MS = 60_000
@@ -211,10 +212,14 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
             const mine = await tx.prepare('SELECT id FROM client_identities WHERE provider = ? AND contact_id = ?').get(slug, st.contact_id)
             if (mine) {
               // У клиента уже был другой аккаунт этого провайдера: ключ ссылки у него действующий, так что перепривязка — его право (отвязать он вправе и так).
-              await tx.prepare('UPDATE client_identities SET subject = ?, created_at = ?, last_login_at = NULL WHERE id = ?').run(subject, ts, mine.id)
+              // Прежний идентификатор уничтожается с актом (ADR-037), новая привязка — новой строкой.
+              const old = await destroyBindings(tx, { contactId: st.contact_id, provider: slug, reason: 'binding_relink', ts, actDate: mskToday() })
+              const info = await tx.prepare('INSERT INTO client_identities (contact_id, provider, subject, created_at) VALUES (?, ?, ?, ?) RETURNING id')
+                .run(st.contact_id, slug, subject, ts)
               // Прежняя привязка снята — её слепку согласия отметка конца.
               await tx.prepare("UPDATE consents SET unlinked_at = ? WHERE contact_id = ? AND provider = ? AND unlinked_at IS NULL").run(ts, st.contact_id, slug)
-              await audit(systemReq, 'update', 'client_identities', mine.id, `${P.name} перепривязан из кабинета: контакт #${st.contact_id}`, tx, st.contact_id)
+              const entry = await audit(systemReq, 'update', 'client_identities', info.lastInsertRowid, `${P.name} перепривязан из кабинета: контакт #${st.contact_id}; акт № ${old.actId}`, tx, st.contact_id)
+              if (old.actId) await appendActLog(tx, old.actId, { at: entry?.at || ts, by: 'system', action: 'удаление привязки входа', detail: `${P.name}: прежний аккаунт заменён клиентом в кабинете; акт № ${old.actId}` }, ts)
             } else {
               const info = await tx.prepare('INSERT INTO client_identities (contact_id, provider, subject, created_at) VALUES (?, ?, ?, ?) RETURNING id')
                 .run(st.contact_id, slug, subject, ts)
@@ -281,9 +286,14 @@ export function registerClientAuth(app, provider, { db, withMutation, audit, now
     if (!key) return reply.code(404).send({ error: 'not_found' })
     await withMutation(async (tx) => {
       // Отвязка — отзыв согласия: строка удаляется физически (ч. 5 ст. 21 152-ФЗ), слепку согласия — отметка конца.
-      const res = await tx.prepare('DELETE FROM client_identities WHERE provider = ? AND contact_id = ?').run(slug, key.contact_id)
-      await closeBindingConsents(tx, key.contact_id, now())
-      if (res?.changes) await audit(systemReq, 'delete', 'client_identities', null, `${P.name} отвязан клиентом: контакт #${key.contact_id}`, tx, key.contact_id)
+      // С актом (задание сайта 2026-12-15, ADR-037): исполнитель — система, в акте за неё отвечает лицо из настроек.
+      const ts = now()
+      const res = await destroyBindings(tx, { contactId: key.contact_id, provider: slug, reason: 'binding_unlink', ts, actDate: mskToday() })
+      await closeBindingConsents(tx, key.contact_id, ts)
+      if (res.removed) {
+        const entry = await audit(systemReq, 'delete', 'client_identities', null, `${P.name} отвязан клиентом: контакт #${key.contact_id}; акт № ${res.actId}`, tx, key.contact_id)
+        await appendActLog(tx, res.actId, { at: entry?.at || ts, by: 'system', action: 'удаление привязки входа', detail: `${P.name} отвязан клиентом; акт № ${res.actId}` }, ts)
+      }
     })
     return reply.code(204).send()
   })

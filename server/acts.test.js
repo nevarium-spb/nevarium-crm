@@ -41,7 +41,7 @@ const all = (sql, ...a) => app.db.prepare(sql).all(...a)
 const count = async (sql, ...a) => Number((await one(sql, ...a)).c)
 const crm = (method, url, payload) => app.inject({ method, url, payload, headers: { cookie } })
 const newContact = async (name) => (await crm('POST', '/api/crm/contacts', { name, phone: '+7 900 000-00-01' })).json().item
-const SIGNER = { operator: 'ТЕСТ Оператор', address: 'ТЕСТ адрес', signerName: 'ТЕСТ Подписант', signerPosition: 'ТЕСТ должность' }
+const SIGNER = { operator: 'ТЕСТ Оператор', address: 'ТЕСТ адрес', processor: 'ТЕСТ Хостинг, ТЕСТ адрес', signerName: 'ТЕСТ Подписант', signerPosition: 'ТЕСТ должность' }
 const signTasks = () => all("SELECT id, title, done FROM tasks WHERE title LIKE 'Подписать акт%' ORDER BY id")
 
 describe('акт при удалении сотрудником', () => {
@@ -70,7 +70,24 @@ describe('акт при удалении сотрудником', () => {
     expect(early.statusCode).toBe(400)
     expect(early.json().error).toBe('signer_required')
 
-    expect((await crm('PATCH', '/api/crm/settings', { act: SIGNER })).statusCode).toBe(200)
+    // Без лица по поручению — тоже нельзя (задание сайта 2026-12-15, ADR-037).
+    const { processor, ...noProcessor } = SIGNER
+    expect((await crm('PATCH', '/api/crm/settings', { act: noProcessor })).statusCode).toBe(200)
+    expect((await crm('POST', `/api/crm/acts/${acts[0].id}/sign`, { method: 'paper' })).json().error).toBe('signer_required')
+    expect((await crm('PATCH', '/api/crm/settings', { act: { processor } })).statusCode).toBe(200)
+    // Удалял сотрудник без ФИО и должности в профиле — акт не подписать, пока их нет.
+    const noName = (await crm('GET', `/api/crm/acts/${acts[0].id}`)).json().item
+    expect(noName).toMatchObject({ ready: false, missing: 'performer_required' })
+    expect(noName.performers).toEqual([expect.objectContaining({ kind: 'user', fullName: '', missing: true })])
+    expect((await crm('POST', `/api/crm/acts/${acts[0].id}/sign`, { method: 'paper' })).json().error).toBe('performer_required')
+    expect((await crm('PATCH', '/api/crm/me', { fullName: 'ТЕСТ Владелец Иванович', position: 'ТЕСТ директор' })).statusCode).toBe(200)
+    const named = (await crm('GET', `/api/crm/acts/${acts[0].id}`)).json().item
+    expect(named.ready).toBe(true)
+    expect(named.performers).toEqual([expect.objectContaining({ kind: 'user', fullName: 'ТЕСТ Владелец Иванович', position: 'ТЕСТ директор' })])
+    // Подписывают все названные: подписант и тот, кто удалял.
+    expect(named.signatures.map((s) => [s.fullName, s.role])).toEqual([['ТЕСТ Владелец Иванович', 'Уничтожение выполнил'], ['ТЕСТ Подписант', 'От оператора']])
+    expect(named.items.map((i) => i.label)).toEqual([expect.stringMatching(new RegExp(`^карточка № ${a.id} от `)), expect.stringMatching(new RegExp(`^карточка № ${b.id} от `))])
+    expect(named.method).toMatch(/Резервные копии хостинга хранятся до 30 дней: копии с этими данными истекут не позже \d\d\.\d\d\.\d{4}/)
     expect((await crm('POST', `/api/crm/acts/${acts[0].id}/sign`, { method: 'fax' })).json().error).toBe('bad_method')
     const ok = await crm('POST', `/api/crm/acts/${acts[0].id}/sign`, { method: 'paper' })
     expect(ok.statusCode, ok.body).toBe(200)
@@ -124,7 +141,7 @@ describe('копия акта в хранилище и восстановлен�
 
     const out = await app.actsStartup()
     expect(out.restored).toBe(1)
-    expect(out.replayed).toEqual({ contacts: 1, requests: 0, failed: 0 })
+    expect(out.replayed).toEqual({ contacts: 1, requests: 0, bindings: 0, free: 0, failed: 0 })
     expect(await count('SELECT COUNT(*) c FROM contacts')).toBe(0)
     const acts = await all('SELECT id, uid, reason FROM destruction_acts ORDER BY id')
     expect(acts.map((a) => [a.id, a.reason])).toEqual([[act.id, 'staff'], [act.id + 1, 'restore']])
@@ -133,7 +150,7 @@ describe('копия акта в хранилище и восстановлен�
 
     // Повторный старт ничего не плодит.
     const again = await app.actsStartup()
-    expect(again).toEqual({ restored: 0, backfilled: 0, replayed: { contacts: 0, requests: 0, failed: 0 } })
+    expect(again).toEqual({ restored: 0, backfilled: 0, replayed: { contacts: 0, requests: 0, bindings: 0, free: 0, failed: 0 } })
     expect(await signTasks()).toHaveLength(2)
   })
 
@@ -215,6 +232,36 @@ describe('срок хранения актов и запросов — 3 год�
     expect(titles).toEqual([expect.stringMatching(/^Уничтожить подписанный экземпляр акта об уничтожении ПДн № 1 от 10\.01\.2022/)])
     // Открытый запрос не трогаем, даже старый: он не исполнен.
     expect((await all('SELECT status FROM pd_requests ORDER BY id')).map((r) => r.status)).toEqual(['new', 'done'])
+  })
+})
+
+describe('автоматическое удаление: кто назван в акте (ADR-037)', () => {
+  it('за программу отвечает лицо из настроек; не задано — подписант; подписи без повторов', async () => {
+    const c = await newContact('ТЕСТ Старый')
+    await app.db.prepare("UPDATE contacts SET created_at = '2020-01-01T10:00:00.000Z' WHERE id = ?").run(c.id)
+    await app.db.prepare("UPDATE interactions SET happened_at = '2020-01-01T10:00:00.000Z', created_at = '2020-01-01T10:00:00.000Z' WHERE contact_id = ?").run(c.id)
+    expect((await app.runRetentionSweep({ today: '2026-12-15' })).expired).toBe(1)
+    const [row] = await all('SELECT * FROM destruction_acts')
+    expect(JSON.parse(row.performers)).toEqual([{ system: true }])
+    const view = async () => (await crm('GET', `/api/crm/acts/${row.id}`)).json().item
+    expect((await view()).missing).toBe('signer_required')
+
+    await crm('PATCH', '/api/crm/settings', { act: SIGNER })
+    let v = await view()
+    expect(v.ready).toBe(true)
+    expect(v.performers).toEqual([expect.objectContaining({ kind: 'system', fullName: 'ТЕСТ Подписант', position: 'ТЕСТ должность' })])
+    expect(v.signatures).toHaveLength(1)
+
+    await crm('PATCH', '/api/crm/settings', { act: { autoName: 'ТЕСТ Ответственный', autoPosition: '' } })
+    expect((await view()).missing).toBe('performer_required')
+    await crm('PATCH', '/api/crm/settings', { act: { autoPosition: 'ТЕСТ администратор' } })
+    v = await view()
+    expect(v.performers).toEqual([expect.objectContaining({ kind: 'system', fullName: 'ТЕСТ Ответственный', position: 'ТЕСТ администратор' })])
+    expect(v.signatures.map((s) => s.fullName)).toEqual(['ТЕСТ Ответственный', 'ТЕСТ Подписант'])
+    // Подписанный акт хранит снимок: смена настроек его не меняет.
+    expect((await crm('POST', `/api/crm/acts/${row.id}/sign`, { method: 'paper' })).statusCode).toBe(200)
+    await crm('PATCH', '/api/crm/settings', { act: { autoName: 'ТЕСТ Другой' } })
+    expect((await view()).performers[0].fullName).toBe('ТЕСТ Ответственный')
   })
 })
 

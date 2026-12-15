@@ -6,7 +6,7 @@ import { buildApp, mskToday } from './app.js'
 import { hashPassword, resetThrottle, verifyPassword, volatileSize, reserveVerify, serializeVerify, verifyOrFake, admitLoginRequest, releaseLoginRequest, inFlightLoginCount, MAX_BUCKETS, MAX_QUEUED_PER_KEY, MAX_QUEUED_PER_SOURCE, MAX_INFLIGHT_LOGIN_REQUESTS, THROTTLE_IP_FREE_ATTEMPTS } from './auth.js'
 import { bootstrapAdmin } from './bootstrap.js'
 import { validSeedInput } from './seed-admin.js'
-import { DUMP_VERSION, LOCK_WAIT_MS, addWorkdays, now } from './db.js'
+import { DUMP_VERSION, LOCK_WAIT_MS, WINBACK_OLD_TITLES, WINBACK_STEPS, addWorkdays, now, renameWinbackTasks } from './db.js'
 import { lockTablesForRestore } from './db-adapter.js'
 import { leadMessage, startOutboxWorker } from './telegram.js'
 
@@ -1486,7 +1486,7 @@ describe('экспорт / импорт / CSV', () => {
     const res = await app.inject({ method: 'POST', url: '/api/crm/import', payload: old, headers: { cookie } })
     expect(res.statusCode, res.body).toBe(200)
     // Дамп вернул карточку с тем же номером и временем создания — CRM удаляет её снова; сделка в сводке — один раз, не дважды.
-    expect(JSON.parse(res.body).replayed).toEqual({ contacts: 1, requests: 0, failed: 0 })
+    expect(JSON.parse(res.body).replayed).toEqual({ contacts: 1, requests: 0, bindings: 0, free: 0, failed: 0 })
     expect((await app.db.prepare('SELECT COUNT(*) c FROM contacts').get()).c).toBe(0)
     expect((await app.db.prepare('SELECT COUNT(*) c FROM deals').get()).c).toBe(0)
     expect(await app.db.prepare('SELECT stage, deals FROM deal_totals').all()).toEqual([{ stage: 'Новый', deals: 1 }])
@@ -1864,6 +1864,59 @@ describe('воронка возврата после отказа', () => {
   const toStage = (id, stage, extra = {}) =>
     app.inject({ method: 'PATCH', url: `/api/crm/deals/${id}`, payload: { stage, ...extra }, headers: { cookie } })
 
+  // Серия — только уточнение актуальности (задание сайта 2026-12-15): тексты, отметка «не связываться», остановка из задачи.
+  it('тексты серии — уточнение актуальности, без предложения услуг', async () => {
+    const id = await makeDeal()
+    await toStage(id, 'Проиграно', { lostReason: 'дорого' })
+    const titles = (await app.db.prepare('SELECT title FROM tasks WHERE winback_sequence_id IS NOT NULL ORDER BY due_date').all()).map((t) => t.title)
+    expect(titles).toEqual(WINBACK_STEPS.map((s) => s.title))
+    expect(titles.every((t) => /актуальна ли задача/.test(t))).toBe(true)
+  })
+
+  it('отметка «не актуально / просил не связываться» в диалоге — серия не запускается, в журнале — причина', async () => {
+    const id = await makeDeal()
+    const res = await toStage(id, 'Проиграно', { lostReason: 'передумал', noContact: true })
+    expect(res.statusCode).toBe(200)
+    expect(JSON.parse(res.body).winback).toEqual({ skipped: true })
+    expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM winback_sequences').get()).c)).toBe(0)
+    expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE winback_sequence_id IS NOT NULL').get()).c)).toBe(0)
+    const log = await app.db.prepare("SELECT contact_id FROM audit_log WHERE action = 'winback_skip'").get()
+    expect(log.contact_id).toBe(1)
+    // noContact — только строго true: строка «true» серию не отменяет.
+    const id2 = (JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: 1, title: 'Второй' }, headers: { cookie } })).body)).item.id
+    expect(JSON.parse((await toStage(id2, 'Проиграно', { noContact: 'true' })).body).winback).toMatchObject({ started: true })
+  })
+
+  it('«Не актуально» в задаче серии: задача закрыта, остальные сняты, серия остановлена; повтор — 409, обычная задача — 400', async () => {
+    const id = await makeDeal()
+    await toStage(id, 'Проиграно', { lostReason: 'дорого' })
+    const [first, ...rest] = await app.db.prepare('SELECT id FROM tasks WHERE winback_sequence_id IS NOT NULL ORDER BY due_date').all()
+    const res = await app.inject({ method: 'POST', url: `/api/crm/tasks/${first.id}/winback-decline`, headers: { cookie } })
+    expect(res.statusCode, res.body).toBe(200)
+    expect(JSON.parse(res.body)).toEqual({ ok: true, removed: rest.length })
+    expect(Number((await app.db.prepare('SELECT done FROM tasks WHERE id = ?').get(first.id)).done)).toBe(1)
+    expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE winback_sequence_id IS NOT NULL').get()).c)).toBe(1)
+    expect((await app.db.prepare('SELECT status FROM winback_sequences').get()).status).toBe('declined')
+    expect((await app.db.prepare("SELECT contact_id FROM audit_log WHERE action = 'winback_decline'").get()).contact_id).toBe(1)
+    expect((await app.inject({ method: 'POST', url: `/api/crm/tasks/${first.id}/winback-decline`, headers: { cookie } })).statusCode).toBe(409)
+    const plain = JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/tasks', payload: { title: 'Обычная', contact_id: 1 }, headers: { cookie } })).body).item.id
+    expect((await app.inject({ method: 'POST', url: `/api/crm/tasks/${plain}/winback-decline`, headers: { cookie } })).statusCode).toBe(400)
+    expect((await app.inject({ method: 'POST', url: '/api/crm/tasks/99999/winback-decline', headers: { cookie } })).statusCode).toBe(404)
+    expect((await app.inject({ method: 'POST', url: `/api/crm/tasks/${first.id}/winback-decline` })).statusCode).toBe(401)
+  })
+
+  it('старые тексты открытых задач серии переименовываются при старте; закрытые и обычные задачи — нет', async () => {
+    const id = await makeDeal()
+    await toStage(id, 'Проиграно', { lostReason: 'дорого' })
+    const tasks = await app.db.prepare('SELECT id FROM tasks WHERE winback_sequence_id IS NOT NULL ORDER BY due_date').all()
+    for (let i = 0; i < tasks.length; i++) await app.db.prepare('UPDATE tasks SET title = ? WHERE id = ?').run(WINBACK_OLD_TITLES[i], tasks[i].id)
+    await app.db.prepare('UPDATE tasks SET done = 1 WHERE id = ?').run(tasks[0].id)
+    await app.db.prepare("INSERT INTO tasks (title, contact_id, done, created_at, updated_at) VALUES (?, 1, 0, ?, ?)").run(WINBACK_OLD_TITLES[1], now(), now())
+    await renameWinbackTasks(app.db)
+    const titles = (await app.db.prepare('SELECT title FROM tasks ORDER BY id').all()).map((t) => t.title)
+    expect(titles).toEqual([WINBACK_OLD_TITLES[0], WINBACK_STEPS[1].title, WINBACK_STEPS[2].title, WINBACK_OLD_TITLES[1]])
+  })
+
   it('перевод в «Проиграно» заводит серию задач на два месяца', async () => {
     const id = await makeDeal()
     const res = await toStage(id, 'Проиграно', { lostReason: 'дорого' })
@@ -2205,7 +2258,7 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     // Акт по этому запросу: заявитель, категории, только база CRM (файлов не было), выгрузка из журнала.
     const act = await app.db.prepare('SELECT * FROM destruction_acts WHERE id = 1').get()
     expect(act).toMatchObject({ reason: 'request_delete', pd_request_id: 1, subject: req.requester, signed_at: null })
-    expect(JSON.parse(act.cards)).toEqual([{ id: 1, created_at: expect.any(String), deals: 2, files: 0 }])
+    expect(JSON.parse(act.cards)).toEqual([{ id: 1, created_at: expect.any(String), deals: 2, files: 0, erased_at: expect.any(String), categories: JSON.parse(act.categories) }])
     expect(JSON.parse(act.categories)).toEqual(expect.arrayContaining(['фамилия, имя (как указаны в обращении)', 'номер телефона',
       expect.stringMatching(/^сведения о заявках и сделках/), expect.stringMatching(/^сведения о согласиях/), expect.stringMatching(/^история обращений/)]))
     expect(JSON.parse(act.categories)).not.toContain('адрес электронной почты')
@@ -2307,7 +2360,7 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
       await app.db.prepare('UPDATE deals SET created_at = ?, closed_at = ? WHERE contact_id = ?').run(OLD, OLD, paid)
       const fresh = JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Новый' }, headers: { cookie } })).body).item.id
 
-      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 7, failed: 0, acts: 0, requests: 0 })
+      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 7, freeExpired: 0, failed: 0, acts: 0, requests: 0 })
       const left = (await app.db.prepare('SELECT id FROM contacts ORDER BY id').all()).map((r) => r.id)
       expect(left).toEqual([wrote, tariff, fresh])
       expect(await app.db.prepare('SELECT quarter, stage, deals FROM deal_totals').get()).toEqual({ quarter: '2022-Q1', stage: 'Оплачено', deals: 1 })
@@ -2319,14 +2372,14 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
       expect(JSON.parse(acts[0].cards).map((c) => c.id).sort((a, b) => a - b)).toEqual([silent, noted, winback, backdated, cabinet, pack, paid])
       expect(acts[0].subject).toBe('')
       // повторный проход ничего не делает
-      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 0, failed: 0, acts: 0, requests: 0 })
+      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 0, freeExpired: 0, failed: 0, acts: 0, requests: 0 })
     })
 
     it('карточки, обезличенные до ADR-035, удаляются уборкой; их сделки — в сводку', async () => {
       await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
       await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Пётр', contact: 'p@x.ru' } })
       await legacyAnonymize(1)
-      expect(await app.runRetentionSweep()).toEqual({ anonymized: 1, expired: 0, failed: 0, acts: 0, requests: 0 })
+      expect(await app.runRetentionSweep()).toEqual({ anonymized: 1, expired: 0, freeExpired: 0, failed: 0, acts: 0, requests: 0 })
       expect((await app.db.prepare('SELECT id FROM contacts').all()).map((r) => r.id)).toEqual([2])
       expect((await app.db.prepare('SELECT deals FROM deal_totals').get()).deals).toBe(1)
     })

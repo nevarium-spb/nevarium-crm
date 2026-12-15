@@ -203,19 +203,37 @@ export function registerAccountRoutes(app, deps) {
 
   // ---------- профиль (любой вошедший — свой) ----------
 
-  app.get('/api/crm/me', async (req) => ({
-    id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role,
-    mailAvailable: mailAvailable(), minPasswordLength: MIN_ACCOUNT_PASSWORD_LENGTH,
-  }))
+  app.get('/api/crm/me', async (req) => {
+    // ФИО и должность — для актов об уничтожении ПДн (п. 3 «г» приказа РКН № 179; ADR-037): в акте вместо почты.
+    const extra = await db.prepare('SELECT full_name, position FROM users WHERE id = ?').get(req.user.id)
+    return {
+      id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role,
+      fullName: extra?.full_name || '', position: extra?.position || '',
+      mailAvailable: mailAvailable(), minPasswordLength: MIN_ACCOUNT_PASSWORD_LENGTH,
+    }
+  })
 
+  // Имя для интерфейса (name) и/или ФИО и должность для актов (fullName, position) — что пришло, то и меняется.
   app.patch('/api/crm/me', { bodyLimit: 2048 }, async (req, reply) => {
-    const name = str(req.body?.name, 100)
-    if (!name) return reply.code(400).send({ error: 'bad_input' })
+    const b = req.body ?? {}
+    const has = (k) => Object.prototype.hasOwnProperty.call(b, k)
+    if (!has('name') && !has('fullName') && !has('position')) return reply.code(400).send({ error: 'bad_input' })
+    const name = has('name') ? str(b.name, 100) : null
+    if (has('name') && !name) return reply.code(400).send({ error: 'bad_input' })
+    const fullName = has('fullName') ? str(b.fullName, 200).replace(/\s+/g, ' ') : null
+    const position = has('position') ? str(b.position, 200).replace(/\s+/g, ' ') : null
     await withMutation(async (tx) => {
-      await tx.prepare('UPDATE users SET name = ? WHERE id = ?').run(name, req.user.id)
-      await audit(req, 'update', 'users', req.user.id, `имя: ${req.user.name} → ${name}`, tx)
+      if (name !== null) {
+        await tx.prepare('UPDATE users SET name = ? WHERE id = ?').run(name, req.user.id)
+        await audit(req, 'update', 'users', req.user.id, `имя: ${req.user.name} → ${name}`, tx)
+      }
+      if (fullName !== null || position !== null) {
+        if (fullName !== null) await tx.prepare('UPDATE users SET full_name = ? WHERE id = ?').run(fullName, req.user.id)
+        if (position !== null) await tx.prepare('UPDATE users SET position = ? WHERE id = ?').run(position, req.user.id)
+        await audit(req, 'update', 'users', req.user.id, 'ФИО и должность для актов изменены', tx)
+      }
     })
-    return { ok: true, name }
+    return { ok: true, ...(name !== null ? { name } : {}), ...(fullName !== null ? { fullName } : {}), ...(position !== null ? { position } : {}) }
   })
 
   app.post('/api/crm/me/email', { bodyLimit: 4096 }, async (req, reply) => {

@@ -15,6 +15,7 @@
 
 import crypto from 'node:crypto'
 import { nvizorPhoneKey } from './nvizor.js'
+import { appendActLog, destroyBindings } from './acts.js'
 import { PLANS, PACKAGE_PLANS, PERIOD_PLANS, STAGES, LIMITS, EXTRAS, rub } from './shared/plans.js'
 import { DEFAULTS, REMINDER_PLANS, loadSettings } from './settings.js'
 
@@ -431,11 +432,12 @@ export async function closeBindingConsents(tx, contactId, ts) {
  * тарифа, ни живой ссылки, привязки входа и незавершённые входы удаляются. Возвращает число удалённых привязок.
  */
 export async function dropBindingsWithoutAccess(tx, contactId, today, ts) {
-  if ((await clientAccessFor(tx, contactId, today)).ok) return 0
-  const n = (await tx.prepare('DELETE FROM client_identities WHERE contact_id = ?').run(contactId))?.changes ?? 0
+  if ((await clientAccessFor(tx, contactId, today)).ok) return { removed: 0, actId: null }
+  // Удаление идентификатора — с актом (достижение цели, ч. 4 ст. 21; задание сайта 2026-12-15, ADR-037).
+  const res = await destroyBindings(tx, { contactId, reason: 'binding_expired', ts, actDate: today })
   await tx.prepare('DELETE FROM oauth_states WHERE contact_id = ?').run(contactId)
   await closeBindingConsents(tx, contactId, ts)
-  return n
+  return res
 }
 
 /** Удаление вместе с контактом (152-ФЗ): вызывается внутри транзакции удаления/обезличивания. */
@@ -852,13 +854,19 @@ export function registerEntitlementRoutes(app, deps) {
     const contactId = Number(req.params.id)
     if (!Number.isInteger(contactId)) return reply.code(400).send({ error: 'bad_id' })
     const n = await withMutation(async (tx) => {
-      const res = await tx.prepare('UPDATE client_links SET revoked_at = ? WHERE contact_id = ? AND revoked_at IS NULL').run(now(), contactId)
+      const ts = now()
+      const res = await tx.prepare('UPDATE client_links SET revoked_at = ? WHERE contact_id = ? AND revoked_at IS NULL').run(ts, contactId)
       const count = res?.changes ?? 0
       // Отозвать всё = закрыть доступ полностью: привязка Яндекс ID тоже снимается, иначе по ней можно войти заново (ADR-029).
-      const unlinked = (await tx.prepare('DELETE FROM client_identities WHERE contact_id = ?').run(contactId))?.changes ?? 0
+      // Снятие привязки — уничтожение идентификатора аккаунта, с актом (задание сайта 2026-12-15, ADR-037).
+      const dropped = await destroyBindings(tx, { contactId, reason: 'binding_revoke', req, ts, actDate: mskToday() })
       await tx.prepare('DELETE FROM oauth_states WHERE contact_id = ?').run(contactId)
-      await closeBindingConsents(tx, contactId, now())
-      await audit(req, 'update', 'client_links', null, `ссылки в кабинет отозваны: ${count} действующих → 0${unlinked ? `; вход через Яндекс ID / VK ID отвязан: ${unlinked}` : ''}`, tx, contactId)
+      await closeBindingConsents(tx, contactId, ts)
+      const text = `ссылки в кабинет отозваны: ${count} действующих → 0${dropped.removed ? `; вход через Яндекс ID / VK ID отвязан: ${dropped.removed}; акт № ${dropped.actId}` : ''}`
+      const entry = await audit(req, 'update', 'client_links', null, text, tx, contactId)
+      if (dropped.actId) {
+        await appendActLog(tx, dropped.actId, { at: entry?.at || ts, by: req.user?.email || 'system', ...(req.user?.id ? { uid: req.user.id } : {}), action: 'удаление привязки входа', detail: text }, ts)
+      }
       return count
     })
     return { ok: true, revoked: n }
@@ -927,9 +935,12 @@ export async function purgeExpiredClientLinks(db, { withMutation, now, today }) 
     // Доступ кончился — привязка входа уходит вместе с ним (задание сайта 2026-12-11). Если у клиента есть тариф или другая живая ссылка — остаётся.
     for (const contactId of new Set(rows.map((r) => r.contact_id))) {
       const dropped = await dropBindingsWithoutAccess(tx, contactId, today, ts)
-      if (dropped) {
+      if (dropped.removed) {
+        const text = `вход через Яндекс ID / VK ID отвязан по концу доступа: ${dropped.removed}, контакт #${contactId}; акт № ${dropped.actId}`
         await tx.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at, contact_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(null, 'system', 'delete', 'client_identities', null, `вход через Яндекс ID / VK ID отвязан по концу доступа: ${dropped}, контакт #${contactId}`, ts, contactId)
+          .run(null, 'system', 'delete', 'client_identities', null, text, ts, contactId)
+        // В акт — без номера карточки в тексте журнала: номер есть в строке акта, а текст журнала сотрёт удаление карточки.
+        await appendActLog(tx, dropped.actId, { at: ts, by: 'system', action: 'удаление привязки входа', detail: `вход через Яндекс ID / VK ID отвязан по концу доступа: ${dropped.removed}; акт № ${dropped.actId}` }, ts)
       }
     }
     return rows.length

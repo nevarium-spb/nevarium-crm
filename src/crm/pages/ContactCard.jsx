@@ -45,6 +45,15 @@ export default function ContactCard({ user }) {
   // Открыты задачи серии «вернуть клиента» — новое действие по умолчанию отмечено как её касание (ADR-036).
   const winbackOpen = tasks.some((t) => !t.done && t.winback_sequence_id)
 
+  const declineWinback = async (t) => {
+    if (!window.confirm('Клиент сказал, что задача не актуальна, или просил не связываться? Эта задача закроется, остальные напоминания серии будут сняты.')) return
+    try {
+      const res = await repo.winbackDecline(t.id)
+      toast(res?.removed ? `Серия остановлена — снято напоминаний: ${res.removed}` : 'Серия остановлена')
+      load()
+    } catch (err) { apiErrorToast(err) }
+  }
+
   const archive = async () => {
     try {
       await repo.update('contacts', contact.id, { archived: contact.archived ? 0 : 1 })
@@ -239,6 +248,9 @@ export default function ContactCard({ user }) {
                   ? `${e.item.type[0].toUpperCase()}${e.item.type.slice(1)}${Number(e.item.winback) ? ' (серия «вернуть клиента»)' : ''}${e.item.note ? ` — ${e.item.note}` : ''}`
                   : `Задача: ${e.item.title}${e.item.done ? ' ✓' : ''}`}
                 <span className="act-time">{relTime(e.at)}</span>
+                {e.kind === 'task' && !e.item.done && e.item.winback_sequence_id ? (
+                  <div><button className="btn task-decline" onClick={() => declineWinback(e.item)}>Не актуально / просил не связываться</button></div>
+                ) : null}
               </div>
             </div>
           ))}

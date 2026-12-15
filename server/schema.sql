@@ -672,3 +672,8 @@ CREATE TABLE IF NOT EXISTS destruction_acts (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_destruction_acts_date ON destruction_acts(act_date, reason);
+-- ADR-037 (задание сайта 2026-12-15): кто уничтожил — список { uid, email, name, full_name, position } или { system: true };
+-- ФИО и должность сотрудника (п. 3 «г» приказа РКН № 179) — в профиле. users в дамп не входят — колонки только здесь.
+ALTER TABLE destruction_acts ADD COLUMN IF NOT EXISTS performers TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS position TEXT NOT NULL DEFAULT '';

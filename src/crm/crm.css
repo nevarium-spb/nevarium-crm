@@ -237,6 +237,14 @@
 .task-check.done { background: var(--gradient-accent); border-color: transparent; }
 .task-check.done::after { content: '✓'; position: absolute; inset: 0; color: #fff; font-size: 12px; line-height: 18px; }
 .task-line.done .task-title { text-decoration: line-through; color: var(--text-3); }
+/* Кнопка остановки серии «вернуть клиента» (задание сайта 2026-12-15): мелкая, но с зоной нажатия под палец. */
+.btn.task-decline { min-height: 36px; padding: 4px 10px; font-size: 12px; flex-shrink: 0; margin-top: 4px; }
+@media (max-width: 639px) {
+  .task-line:has(.task-decline) { flex-wrap: wrap; }
+  .task-line .task-decline { order: 5; flex-basis: 100%; }
+  /* Флажок, заголовок, срок и крестик — одной строкой, кнопка серии — под ними. */
+  .task-line:has(.task-decline) .task-title { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+}
 .task-due { margin-left: auto; font-size: 12px; color: var(--text-3); white-space: nowrap; }
 .task-due.over { color: var(--warn); font-weight: 600; }
 
@@ -774,6 +782,11 @@
 .act-log td:first-child { white-space: nowrap; }
 .act-sign { display: flex; gap: 16px; align-items: flex-end; flex-wrap: wrap; margin-top: 26px; font-size: 14px; }
 .act-sign-line { min-width: 160px; text-align: center; color: var(--text-3); }
+/* Подписи всех, кто назван в акте (ADR-037): у каждого — своя строка с ролью. */
+.act-sign-block { margin-top: 18px; }
+.act-sign-block .act-sign { margin-top: 6px; }
+.act-sign-role { font-size: 12.5px; color: var(--text-3); }
+.act-log.act-items td:first-child { white-space: normal; }
 .act-foot { margin-top: 18px; font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
 .acts-list .row-line { gap: 10px; }
 @media (max-width: 639px) {
@@ -788,6 +801,7 @@
   .act-log td { border: 0; padding: 2px 0; white-space: normal; }
   .act-log td:first-child { white-space: normal; color: var(--text-3); }
   .act-log td[data-label]::before { content: attr(data-label) ': '; color: var(--text-3); }
+  .act-log.act-items td:first-child { color: inherit; }
 }
 @media print {
   .crm-rail, .crm-fab, .crm-toasts, .no-print, .crm::before { display: none !important; }
