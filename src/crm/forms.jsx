@@ -6,7 +6,9 @@ import { LEAD_PLANS, INVOICE_CHANNELS, INVOICE_CHANNEL_LABEL, INVOICE_CONTACT_MA
 import { CHANNELS } from '../shared/attribution.js'
 
 export { STAGES }
-export const INTERACTION_TYPES = ['звонок', 'встреча', 'письмо', 'сообщение', 'другое']
+// «Заметка» (было «другое», ADR-036) — запись для себя: срок хранения данных клиента она не продлевает, в отличие от
+// звонка, встречи, письма и сообщения (правило — lastActivity в server/app.js).
+export const INTERACTION_TYPES = ['звонок', 'встреча', 'письмо', 'сообщение', 'заметка']
 
 const TITLES = {
   contacts: ['Новый контакт', 'Контакт'],
@@ -50,6 +52,7 @@ export function EntityModal({ entity, initial = {}, onSaved, onClose }) {
       if (entity === 'deals' && data.amount === '') data.amount = null
       if (entity === 'deals' && data.amount != null) data.amount = Number(data.amount)
       if (data.contact_id) data.contact_id = Number(data.contact_id)
+      if (entity === 'interactions') data.winback = data.winback ? 1 : 0
       let res
       if (isEdit) {
         res = await repo.update(entity, initial.id, { ...data, expectedUpdatedAt: initial.updated_at })
@@ -166,6 +169,13 @@ export function EntityModal({ entity, initial = {}, onSaved, onClose }) {
               <label>Когда<input type="datetime-local" value={values.happened_at?.slice(0, 16) ?? ''} onChange={set('happened_at')} /></label>
             </div>
             <label>Заметка<textarea value={values.note ?? ''} onChange={set('note')} maxLength={2000} autoFocus /></label>
+            {/* Касания серии «вернуть клиента» — инициатива CRM, а не обращение клиента: срок хранения они не продлевают
+                (ADR-036). Галочка включается сама, если у клиента открыты задачи серии; её можно снять. */}
+            <label className="tariff-check">
+              <input type="checkbox" checked={Boolean(Number(values.winback))}
+                onChange={(e) => { dirty.current = true; setValues((v) => ({ ...v, winback: e.target.checked ? 1 : 0 })) }} />
+              Касание по серии «вернуть клиента» — срок хранения данных не продлевает
+            </label>
           </>
         )}
         {error && <p className="field-error" role="alert">{error}</p>}

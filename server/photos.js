@@ -53,15 +53,17 @@ export function createS3(env = process.env, { fetchImpl = globalThis.fetch, cloc
 
   // extra — заголовки, которые НЕ подписываем (Range); timeoutMs — для потоковой отдачи видео нужен долгий.
   // key '' — запрос к самому бакету; query — подресурс без значения ('cors'); signedExtra — заголовки, которые надо подписать (Content-MD5).
-  async function call(method, key, { body = Buffer.alloc(0), mime, extra = {}, timeoutMs = 60_000, query = '', signedExtra = {} } = {}) {
+  // rawQuery — готовая каноническая строка параметров (отсортирована, значения закодированы): список объектов, ADR-036.
+  async function call(method, key, { body = Buffer.alloc(0), mime, extra = {}, timeoutMs = 60_000, query = '', rawQuery = '', signedExtra = {} } = {}) {
     if (!configured) throw Object.assign(new Error('s3_not_configured'), { code: 'S3_NOT_CONFIGURED' })
     const url = new URL(key ? `${endpoint}/${bucket}/${key}` : `${endpoint}/${bucket}`)
     if (query) url.search = query
+    if (rawQuery) url.search = rawQuery
     const amzDate = clock().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')
     const payloadHash = body.length ? sha256hex(body) : EMPTY_SHA
     const signed = { host: url.host, 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate, ...signedExtra }
     if (mime) signed['content-type'] = mime
-    const authorization = signV4({ method, path: url.pathname, query: query ? `${query}=` : '', headers: signed, body, region, service: 's3', keyId, secret })
+    const authorization = signV4({ method, path: url.pathname, query: rawQuery || (query ? `${query}=` : ''), headers: signed, body, region, service: 's3', keyId, secret })
     const headers = { 'X-Amz-Content-Sha256': payloadHash, 'X-Amz-Date': amzDate, Authorization: authorization, ...signedExtra, ...extra }
     if (mime) headers['Content-Type'] = mime
     let res
@@ -103,6 +105,36 @@ export function createS3(env = process.env, { fetchImpl = globalThis.fetch, cloc
       const md5 = crypto.createHash('md5').update(body).digest('base64')
       const res = await call('PUT', '', { query: 'cors', body, mime: 'application/xml', signedExtra: { 'content-md5': md5 } })
       if (!res.ok) throw Object.assign(new Error(`S3 PUT cors ${res.status}`), { code: `HTTP_${res.status}` })
+    },
+    /**
+     * Ключи объектов с префиксом (ListObjectsV2, постранично) — копии актов об уничтожении при восстановлении базы (ADR-036).
+     * Ключи CRM — латиница, цифры, «/», «-», «.»: XML-экранирования в них нет.
+     */
+    async list(prefix) {
+      const keys = []
+      let token = ''
+      for (let page = 0; page < 1000; page++) {
+        const params = { 'list-type': '2', prefix, ...(token ? { 'continuation-token': token } : {}) }
+        const rawQuery = Object.keys(params).sort().map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(params[k])}`).join('&')
+        const res = await call('GET', '', { rawQuery })
+        if (!res.ok) throw Object.assign(new Error(`S3 LIST ${res.status}`), { code: `HTTP_${res.status}` })
+        const xml = await res.text()
+        for (const m of xml.matchAll(/<Key>([^<]*)<\/Key>/g)) keys.push(m[1])
+        const next = /<IsTruncated>true<\/IsTruncated>/.test(xml) && xml.match(/<NextContinuationToken>([^<]*)<\/NextContinuationToken>/)
+        if (!next) break
+        token = next[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+      }
+      return keys
+    },
+    /**
+     * Состояние версий объектов бакета (GetBucketVersioning): 'Enabled' | 'Suspended' | '' (никогда не включались).
+     * Пока версии не включены, удалённый объект не остаётся в бакете старой версией (ADR-036, вопрос сайта 1).
+     */
+    async getVersioning() {
+      const res = await call('GET', '', { query: 'versioning' })
+      if (!res.ok) throw Object.assign(new Error(`S3 GET versioning ${res.status}`), { code: `HTTP_${res.status}` })
+      const m = (await res.text()).match(/<Status>([^<]*)<\/Status>/)
+      return m ? m[1] : ''
     },
     /** Размер и тип объекта без скачивания; null — объекта нет. Для проверки видео, залитого клиентом прямо в бакет. */
     async head(key) {

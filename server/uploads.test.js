@@ -555,7 +555,7 @@ describe('удаление, обезличивание, слияние, импо
     await empty(id)
     expect(await count('SELECT COUNT(*) c FROM photo_deletions')).toBe(3)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('удаление контакта — то же самое', async () => {
@@ -564,7 +564,7 @@ describe('удаление, обезличивание, слияние, импо
     expect((await crm('DELETE', `/api/crm/contacts/${id}`)).statusCode).toBe(200)
     await empty(id)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('слияние переносит приёмы, файлы, отчёты, очередь; одинаковый номер отчёта у обеих — остаётся один', async () => {
@@ -588,7 +588,7 @@ describe('удаление, обезличивание, слияние, импо
     expect(imp.statusCode).toBe(200)
     await empty(id)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 })
 
@@ -612,7 +612,7 @@ describe('хранилище: проверка формы загрузки и п
       ['файл больше лимита из подписи отклоняется', true],
       ['удаление', true],
     ])
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('хранилище не соблюдает лимит — шаг падает с понятным кодом; форму не приняло — дальше не идём', async () => {
@@ -699,7 +699,7 @@ describe('проверка безопасности 2026-10-22', () => {
     expect((await photo(op.id, op.token, JPEG(), { idx: 0 })).statusCode).toBe(404)
     expect(await count('SELECT COUNT(*) c FROM upload_files')).toBe(0)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('отчёт: данные клиента удалили во время загрузки PDF — 404, отчёта нет, объект удалён', async () => {
@@ -708,7 +708,7 @@ describe('проверка безопасности 2026-10-22', () => {
     expect((await publishReport(PHONE, PDF())).statusCode).toBe(404)
     expect(await count('SELECT COUNT(*) c FROM reports')).toBe(0)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('фото из заявки (ADR-022): контакт удалили во время загрузки — 404, фото не повисает на удалённом человеке', async () => {
@@ -719,7 +719,7 @@ describe('проверка безопасности 2026-10-22', () => {
     expect(res.statusCode).toBe(404)
     expect(await count('SELECT COUNT(*) c FROM lead_photos')).toBe(0)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('имя в приветствии письма: без ссылок и адресов, не длиннее 60 символов', () => {

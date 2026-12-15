@@ -6,6 +6,8 @@
 //   notify.telegram / notify.max          — канал уведомлений включён (true/false)
 //   reminder_days.<тариф>                 — за сколько дней напоминать о конце срока
 //   free_link_days                        — срок личной ссылки кабинета Free, дней
+//   act.operator / act.address            — оператор ПДн и его адрес для акта об уничтожении (ADR-036; приказ РКН № 179, п. 3)
+//   act.signer_name / act.signer_position — ФИО и должность того, кто подписывает акт (заполняет владелец, не код)
 
 import { PLANS } from './shared/plans.js'
 
@@ -23,7 +25,16 @@ export const DEFAULTS = {
   'reminder_days.monthly': 7,
   'reminder_days.company': 7,
   free_link_days: 7,
+  // Реквизиты акта об уничтожении ПДн (ADR-036): пусто — в акте остаётся место для заполнения от руки.
+  'act.operator': '',
+  'act.address': '',
+  'act.signer_name': '',
+  'act.signer_position': '',
 }
+
+/** Поля акта: ключ настройки → имя в API. Строки до ACT_TEXT_MAX символов, без переводов строк. */
+export const ACT_FIELDS = { operator: 'act.operator', address: 'act.address', signerName: 'act.signer_name', signerPosition: 'act.signer_position' }
+export const ACT_TEXT_MAX = 300
 
 const RANGES = { reminder_days: [1, 365], free_link_days: [1, 90] }
 
@@ -31,6 +42,7 @@ const RANGES = { reminder_days: [1, 365], free_link_days: [1, 90] }
 export function normalizeSetting(key, value) {
   if (!(key in DEFAULTS)) return undefined
   if (key.startsWith('notify.') || key.startsWith('client_mail.')) return typeof value === 'boolean' ? value : undefined
+  if (key.startsWith('act.')) return typeof value === 'string' && value.length <= ACT_TEXT_MAX * 2 ? value.replace(/\s+/g, ' ').trim().slice(0, ACT_TEXT_MAX) : undefined
   const [min, max] = key.startsWith('reminder_days.') ? RANGES.reminder_days : RANGES[key]
   const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
   return Number.isInteger(n) && n >= min && n <= max ? n : undefined
@@ -62,6 +74,7 @@ export function settingsView(s) {
     clientMail: { enabled: s['client_mail.enabled'] },
     reminderDays: Object.fromEntries(REMINDER_PLANS.map((p) => [p, s[`reminder_days.${p}`]])),
     freeLinkDays: s.free_link_days,
+    act: Object.fromEntries(Object.entries(ACT_FIELDS).map(([k, key]) => [k, s[key]])),
   }
 }
 
@@ -96,6 +109,15 @@ export function parseSettingsPatch(body) {
       const n = normalizeSetting(key, v)
       if (n === undefined) return bad()
       changes[key] = n
+    }
+  }
+  if (b.act !== undefined) {
+    if (!b.act || typeof b.act !== 'object') return bad()
+    for (const [k, v] of Object.entries(b.act)) {
+      const key = ACT_FIELDS[k]
+      const s = key && normalizeSetting(key, v)
+      if (s === undefined || !key) return bad()
+      changes[key] = s
     }
   }
   if (b.freeLinkDays !== undefined) {

@@ -215,7 +215,7 @@ describe('источник заявки и отчёт «канал → заяв�
     expect(await deals()).toHaveLength(0)
     const totals = await app.db.prepare('SELECT * FROM deal_totals').all()
     expect(totals).toHaveLength(1)
-    expect(Object.keys(totals[0]).sort()).toEqual(['amount', 'deals', 'id', 'project_id', 'quarter', 'stage'])
+    expect(Object.keys(totals[0]).sort()).toEqual(['deals', 'id', 'project_id', 'quarter', 'stage'])
   })
 
   it('экспорт → импорт сохраняет источник сделки', async () => {

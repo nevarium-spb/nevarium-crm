@@ -254,7 +254,9 @@ const DEMO_FILTERED = new Set()
 // v13 (2026-12-11): у consents колонки provider/unlinked_at (согласие на привязку Яндекс ID / VK ID).
 // v14 (2026-12-13): у audit_log колонка contact_id (номер карточки в журнале стирается с её удалением, ADR-034).
 // v15 (2026-12-13): таблица deal_totals (сводка сделок удалённых клиентов) и колонка pd_requests.erased_at (ADR-035).
-export const DUMP_VERSION = 15
+// v16 (2026-12-14): interactions.winback, pd_requests.outcome; у deal_totals больше нет amount (ADR-036). Импорт v15 сумму
+// сводки отбрасывает. Акты об уничтожении (destruction_acts) в дамп НЕ входят — импорт их не трогает (повтор удалений).
+export const DUMP_VERSION = 16
 
 /**
  * Дамп — ОДИН согласованный снимок базы, не серия независимых чтений

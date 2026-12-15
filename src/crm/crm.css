@@ -757,3 +757,44 @@
   .an-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .an-block { margin-bottom: 16px; }
+
+/* ---------- акт об уничтожении ПДн (ADR-036): лист документа и печать ---------- */
+.act-doc { max-width: 820px; line-height: 1.5; }
+.act-title { text-align: center; font-size: 17px; margin: 0 0 6px; }
+.act-date { text-align: right; color: var(--text-2); margin-bottom: 14px; }
+.act-fields { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 8px 16px; margin: 0; font-size: 14px; }
+.act-fields dt { color: var(--text-3); }
+.act-fields dd { margin: 0; color: var(--text-1); overflow-wrap: anywhere; }
+.act-fields ul { margin: 0; padding-left: 18px; }
+.act-sub { font-size: 14px; margin: 18px 0 8px; }
+.act-log-wrap { overflow-x: auto; }
+.act-log { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.act-log th, .act-log td { text-align: left; padding: 6px 8px; border: 1px solid var(--glass-border); vertical-align: top; }
+.act-log td:last-child { overflow-wrap: anywhere; }
+.act-log td:first-child { white-space: nowrap; }
+.act-sign { display: flex; gap: 16px; align-items: flex-end; flex-wrap: wrap; margin-top: 26px; font-size: 14px; }
+.act-sign-line { min-width: 160px; text-align: center; color: var(--text-3); }
+.act-foot { margin-top: 18px; font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
+.acts-list .row-line { gap: 10px; }
+@media (max-width: 639px) {
+  .act-fields { grid-template-columns: 1fr; gap: 2px; }
+  .act-fields dd { margin-bottom: 8px; }
+}
+/* Телефон: журнал акта — карточками (запись = блок), а не узкой таблицей с переносом посреди слова. На печать не влияет. */
+@media screen and (max-width: 639px) {
+  .act-log thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .act-log, .act-log tbody, .act-log tr, .act-log td { display: block; width: 100%; }
+  .act-log tr { border: 1px solid var(--glass-border); border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; }
+  .act-log td { border: 0; padding: 2px 0; white-space: normal; }
+  .act-log td:first-child { white-space: normal; color: var(--text-3); }
+  .act-log td[data-label]::before { content: attr(data-label) ': '; color: var(--text-3); }
+}
+@media print {
+  .crm-rail, .crm-fab, .crm-toasts, .no-print, .crm::before { display: none !important; }
+  .crm, .crm-main { display: block; padding: 0; margin: 0; background: #fff; color: #000; min-height: 0; }
+  .act-doc { max-width: none; border: 0; box-shadow: none; background: #fff; color: #000; padding: 0; backdrop-filter: none; }
+  .act-doc *, .act-fields dt, .act-fields dd, .act-date, .act-foot, .act-sign-line { color: #000 !important; }
+  .act-log th, .act-log td { border-color: #000; }
+  .act-log td:first-child { white-space: nowrap; }
+  .act-fields { grid-template-columns: 200px 1fr; }
+}

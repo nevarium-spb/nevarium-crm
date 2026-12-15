@@ -61,7 +61,17 @@ const retentionTick = async () => {
     app.log.error({ code: err.code }, 'retention sweep failed')
   }
 }
-setTimeout(retentionTick, 60_000).unref()
+// Акты об уничтожении (ADR-036) — до первой уборки: акты из копий в S3 (база восстановлена из бэкапа Timeweb), акты задним
+// числом за удаления до ADR-036, повтор удалений, вернувшихся с восстановлением. Затем уборка, дальше — раз в час.
+setTimeout(async () => {
+  try {
+    const r = await app.actsStartup()
+    app.log.info({ restored: r.restored, backfilled: r.backfilled, replayed: r.replayed }, 'acts startup')
+  } catch (err) {
+    app.log.error({ code: err.code }, 'acts startup failed')
+  }
+  await retentionTick()
+}, 60_000).unref()
 setInterval(retentionTick, 60 * 60_000).unref()
 
 const port = Number(process.env.PORT || 3001)

@@ -611,13 +611,13 @@ describe('слияние дублей', () => {
   })
 })
 
-describe('дамп (v15)', () => {
+describe('дамп (v16)', () => {
   it('экспорт → импорт сохраняет привязки; незавершённые входы стираются', async () => {
     const id = await vizorClient()
     await link(await linkKey())
     await post('/api/client/auth/yandex/start', { intent: 'login' })
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(15)
+    expect(dump.version).toBe(16)
     expect(dump.client_identities).toHaveLength(1)
     expect(dump).not.toHaveProperty('oauth_states')
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)

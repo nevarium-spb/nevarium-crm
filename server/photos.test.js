@@ -282,7 +282,7 @@ describe('test-s3 (диагностика хранилища из консоли
   it('проверка: запись, чтение, удаление; в бакете ничего не остаётся', async () => {
     const steps = await checkS3(s3)
     expect(steps.map((s) => [s.name, s.ok])).toEqual([['запись', true], ['чтение', true], ['удаление', true]])
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('запись упала — дальше не идём; чтение подменено — ошибка, но удаление всё равно выполняется', async () => {
@@ -295,7 +295,7 @@ describe('test-s3 (диагностика хранилища из консоли
     s3.get = async () => Buffer.from('другое')
     const bad = await checkS3(s3)
     expect(bad.map((s) => [s.name, s.ok])).toEqual([['запись', true], ['чтение', false], ['удаление', true]])
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('подсказки: доступ, бакет, связь, не настроено', () => {
@@ -333,7 +333,7 @@ describe('приём: POST /api/leads/{request_id}/photos', () => {
     const { request_id } = await lead()
     const res = await photo(request_id, Buffer.from('<script>alert(1)</script> not really a picture'), { type: 'image/jpeg' })
     expect(res.statusCode).toBe(415)
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
     expect((await photo(request_id, Buffer.alloc(0))).statusCode).toBe(415)
   })
 
@@ -476,7 +476,7 @@ describe('удаление: строка и объект не расходятс
     expect(await count('photo_deletions')).toBe(2)
     expect(s3.store.size).toBe(2)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
     expect(await count('photo_deletions')).toBe(0)
   })
 
@@ -506,7 +506,7 @@ describe('удаление: строка и объект не расходятс
     expect(await one('SELECT attempts, last_error FROM photo_deletions')).toMatchObject({ attempts: 1, last_error: 'ECONNECTION' })
     s3.failDel = false
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('удаление по требованию стирает фото клиента (ADR-035)', async () => {
@@ -516,7 +516,7 @@ describe('удаление: строка и объект не расходятс
     expect(await count('lead_photos')).toBe(0)
     expect(await count('lead_intake')).toBe(0)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('удаление контакта стирает и фото, привязанные к нему напрямую (если сделку удалили раньше)', async () => {
@@ -531,7 +531,7 @@ describe('удаление: строка и объект не расходятс
     expect((await crm('DELETE', `/api/crm/contacts/${deal.contact_id}`)).statusCode).toBe(200)
     expect(await count('lead_photos')).toBe(0)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 
   it('импорт дампа удаляет все фото: файлов в дампе нет, а id контактов после восстановления другие', async () => {
@@ -542,7 +542,7 @@ describe('удаление: строка и объект не расходятс
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)
     expect(await count('lead_photos')).toBe(0)
     await app.photoSweep()
-    expect(s3.store.size).toBe(0)
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toEqual([])
   })
 })
 

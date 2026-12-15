@@ -1476,7 +1476,7 @@ describe('экспорт / импорт / CSV', () => {
     expect(await app.db.prepare('SELECT stage, deals FROM deal_totals').get()).toEqual({ stage: 'Новый', deals: 1 })
   })
 
-  it('дамп без сводки (до v15) стирает её: сделки, которые он вернёт, иначе посчитались бы дважды', async () => {
+  it('дамп без сводки (до v15) стирает её; удаление, сделанное после снятия дампа, повторяется по акту (ADR-036)', async () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
     const old = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/export', headers: { cookie } })).body)
     delete old.deal_totals
@@ -1485,8 +1485,35 @@ describe('экспорт / импорт / CSV', () => {
     expect((await app.db.prepare('SELECT COUNT(*) c FROM deal_totals').get()).c).toBe(1)
     const res = await app.inject({ method: 'POST', url: '/api/crm/import', payload: old, headers: { cookie } })
     expect(res.statusCode, res.body).toBe(200)
+    // Дамп вернул карточку с тем же номером и временем создания — CRM удаляет её снова; сделка в сводке — один раз, не дважды.
+    expect(JSON.parse(res.body).replayed).toEqual({ contacts: 1, requests: 0, failed: 0 })
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM contacts').get()).c).toBe(0)
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM deals').get()).c).toBe(0)
+    expect(await app.db.prepare('SELECT stage, deals FROM deal_totals').all()).toEqual([{ stage: 'Новый', deals: 1 }])
+    // Повторное удаление — тоже с актом: суточный, причина «повторное уничтожение после восстановления».
+    expect((await app.db.prepare("SELECT COUNT(*) c FROM destruction_acts WHERE reason = 'restore'").get()).c).toBe(1)
+  })
+
+  it('дамп без сводки (до v15) стирает её: сделки, которые он вернёт, иначе посчитались бы дважды', async () => {
+    await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
+    await app.inject({ method: 'PATCH', url: '/api/crm/deals/1', payload: { stage: 'Оплачено' }, headers: { cookie } })
+    await app.db.prepare("INSERT INTO deal_totals (project_id, quarter, stage, deals) VALUES (1, '2026-Q3', 'Оплачено', 4)").run()
+    const old = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/export', headers: { cookie } })).body)
+    delete old.deal_totals
+    old.version = 14
+    const res = await app.inject({ method: 'POST', url: '/api/crm/import', payload: old, headers: { cookie } })
+    expect(res.statusCode, res.body).toBe(200)
     expect((await app.db.prepare('SELECT COUNT(*) c FROM deal_totals').get()).c).toBe(0)
     expect((await app.db.prepare('SELECT COUNT(*) c FROM deals').get()).c).toBe(1)
+  })
+
+  it('дамп v15 с суммами в сводке принимается: суммы отбрасываются, число сделок остаётся', async () => {
+    const dump = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/export', headers: { cookie } })).body)
+    dump.version = 15
+    dump.deal_totals = [{ id: 1, project_id: 1, quarter: '2026-Q3', stage: 'Оплачено', deals: 2, amount: 12000 }]
+    const res = await app.inject({ method: 'POST', url: '/api/crm/import', payload: dump, headers: { cookie } })
+    expect(res.statusCode, res.body).toBe(200)
+    expect(await app.db.prepare('SELECT project_id, quarter, stage, deals FROM deal_totals').all()).toEqual([{ project_id: 1, quarter: '2026-Q3', stage: 'Оплачено', deals: 2 }])
   })
 
   it('старый дамп (v1) не стирает сегодняшние записи о ПДн, но рвёт их привязку к контактам', async () => {
@@ -2149,24 +2176,53 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
 
     const res = await erase(1)
     expect(res.statusCode, res.body).toBe(200)
-    expect(JSON.parse(res.body)).toEqual({ ok: true, deals: 3 })
+    expect(JSON.parse(res.body)).toEqual({ ok: true, deals: 3, requestId: 1, actId: 1 })
 
-    for (const t of ['contacts', 'deals', 'interactions', 'tasks', 'consents', 'winback_sequences']) {
+    for (const t of ['contacts', 'deals', 'interactions', 'consents', 'winback_sequences']) {
       expect((await app.db.prepare(`SELECT COUNT(*) c FROM ${t}`).get()).c, t).toBe(0)
     }
-    const totals = await app.db.prepare('SELECT project_id, quarter, stage, deals, amount FROM deal_totals ORDER BY quarter').all()
-    expect(totals.map((r) => ({ ...r, amount: Number(r.amount) }))).toEqual([
-      { project_id: 1, quarter: '2025-Q2', stage: 'Переговоры', deals: 1, amount: 100 },
-      { project_id: 1, quarter: '2026-Q4', stage: 'Оплачено', deals: 1, amount: 5000 },
+    // Из задач осталась только «Подписать акт» (ADR-036) — общая, без контакта.
+    expect((await app.db.prepare('SELECT title, contact_id FROM tasks').all()).map((t) => [t.title.slice(0, 34), t.contact_id]))
+      .toEqual([['Подписать акт об уничтожении ПДн №', null]])
+    // В сводке — только число сделок, без сумм (ADR-036).
+    expect(await app.db.prepare('SELECT project_id, quarter, stage, deals FROM deal_totals ORDER BY quarter').all()).toEqual([
+      { project_id: 1, quarter: '2025-Q2', stage: 'Переговоры', deals: 1 },
+      { project_id: 1, quarter: '2026-Q4', stage: 'Оплачено', deals: 1 },
     ])
-    // итоги на главной не поехали: «Оплачено» и «всего сделок» считают сводку, воронка открытых — нет
+    // На главной «Оплачено»: число — с удалёнными, рубли — только по текущим сделкам. Воронка открытых — только текущие.
     const dash = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/dashboard', headers: { cookie } })).body)
-    expect(dash.terminal.find((t) => t.stage === 'Оплачено')).toEqual({ stage: 'Оплачено', n: 1, sum: 5000 })
+    expect(dash.terminal.find((t) => t.stage === 'Оплачено')).toEqual({ stage: 'Оплачено', n: 1, sum: 0, erased: 1 })
     expect(dash.counts).toMatchObject({ deals: 2, erasedDeals: 2 })
     expect(dash.funnel.find((f) => f.stage === 'Переговоры').n).toBe(0)
-    // в журнале — что сделано, без номера карточки
+    // в журнале — что сделано, без номера карточки, со ссылкой на акт
     expect(await app.db.prepare("SELECT entity_id, contact_id, detail FROM audit_log WHERE action = 'delete' AND entity = 'contacts'").get())
-      .toEqual({ entity_id: null, contact_id: null, detail: 'исполнение запроса субъекта ПДн: удаление; сделок в сводку: 2' })
+      .toEqual({ entity_id: null, contact_id: null, detail: 'исполнение запроса субъекта ПДн: удаление; сделок в сводку: 2; акт № 1' })
+    // Кнопка в карточке сама заводит исполненный запрос: контакт заявителя — из карточки, итог «данные удалены».
+    const req = await app.db.prepare('SELECT * FROM pd_requests WHERE id = 1').get()
+    expect(req).toMatchObject({ kind: 'delete', status: 'done', source: 'manual', verified_method: 'manual', outcome: 'erased', contact_id: null, note: '' })
+    expect(req.requester).toContain('555-14-88')
+    expect(req.erased_at).toBeTruthy()
+    // Акт по этому запросу: заявитель, категории, только база CRM (файлов не было), выгрузка из журнала.
+    const act = await app.db.prepare('SELECT * FROM destruction_acts WHERE id = 1').get()
+    expect(act).toMatchObject({ reason: 'request_delete', pd_request_id: 1, subject: req.requester, signed_at: null })
+    expect(JSON.parse(act.cards)).toEqual([{ id: 1, created_at: expect.any(String), deals: 2, files: 0 }])
+    expect(JSON.parse(act.categories)).toEqual(expect.arrayContaining(['фамилия, имя (как указаны в обращении)', 'номер телефона',
+      expect.stringMatching(/^сведения о заявках и сделках/), expect.stringMatching(/^сведения о согласиях/), expect.stringMatching(/^история обращений/)]))
+    expect(JSON.parse(act.categories)).not.toContain('адрес электронной почты')
+    expect(JSON.parse(act.systems)).toHaveLength(1)
+    expect(JSON.parse(act.log).map((e) => e.detail)).toEqual(['исполнение запроса субъекта ПДн: удаление; сделок в сводку: 2; акт № 1'])
+    // В акте нет имени клиента — только контакт, с которого он обратился.
+    expect(JSON.stringify(act)).not.toMatch(/Марина|Соколова|звонить после 18/)
+  })
+
+  it('«Удалить по требованию» с отзывом согласия и контактом из обращения: запрос вида stop, акт с этим контактом', async () => {
+    await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
+    const res = await app.inject({ method: 'POST', url: '/api/crm/contacts/1/erase', payload: { kind: 'stop', requester: 'Telegram @marina' }, headers: { cookie } })
+    expect(res.statusCode, res.body).toBe(200)
+    expect(await app.db.prepare('SELECT kind, requester, outcome FROM pd_requests').get()).toEqual({ kind: 'stop', requester: 'Telegram @marina', outcome: 'erased' })
+    expect(await app.db.prepare('SELECT reason, subject FROM destruction_acts').get()).toEqual({ reason: 'request_stop', subject: 'Telegram @marina' })
+    const bad = await app.inject({ method: 'POST', url: '/api/crm/contacts/1/erase', payload: { kind: 'export' }, headers: { cookie } })
+    expect(bad.statusCode).toBe(400)
   })
 
   it('сводка складывается: две сделки одного квартала и стадии — одна строка', async () => {
@@ -2174,8 +2230,9 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     await app.db.prepare('UPDATE deals SET amount = 300').run()
     await erase(1)
     await erase(2)
-    const rows = await app.db.prepare('SELECT stage, deals, amount FROM deal_totals').all()
-    expect(rows.map((r) => ({ ...r, amount: Number(r.amount) }))).toEqual([{ stage: 'Новый', deals: 2, amount: 600 }])
+    expect(await app.db.prepare('SELECT stage, deals FROM deal_totals').all()).toEqual([{ stage: 'Новый', deals: 2 }])
+    // По требованию — свой акт на каждый запрос.
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM destruction_acts').get()).c).toBe(2)
     const vizor = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/dashboard?project=nevarium-vizor', headers: { cookie } })).body)
     expect(vizor.counts.erasedDeals).toBe(0)
   })
@@ -2186,7 +2243,7 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     expect((await app.db.prepare("SELECT COUNT(*) c FROM winback_sequences WHERE status = 'active'").get()).c).toBe(1)
     expect((await erase(1)).statusCode).toBe(200)
     expect((await app.db.prepare('SELECT COUNT(*) c FROM winback_sequences').get()).c).toBe(0)
-    expect((await app.db.prepare('SELECT COUNT(*) c FROM tasks').get()).c).toBe(0)
+    expect((await app.db.prepare("SELECT COUNT(*) c FROM tasks WHERE title NOT LIKE 'Подписать акт%'").get()).c).toBe(0)
     expect((await app.db.prepare('SELECT stage, deals FROM deal_totals').get())).toEqual({ stage: 'Проиграно', deals: 1 })
   })
 
@@ -2196,11 +2253,12 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     expect((await erase(1)).statusCode).toBe(404)
     expect((await app.db.prepare('SELECT deals FROM deal_totals').get()).deals).toBe(1)
     expect((await app.inject({ method: 'POST', url: '/api/crm/contacts/1/anonymize', headers: { cookie } })).statusCode).toBe(404)
+    // Запрос 1 завела сама кнопка «Удалить по требованию» (ADR-036); с сайта — второй.
     await app.inject({ method: 'POST', url: '/api/pd-requests', payload: { contact: 'x@x.ru' } })
-    const old = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done', anonymize: true }, headers: { cookie } })
+    const old = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/2', payload: { status: 'done', anonymize: true }, headers: { cookie } })
     expect(old.statusCode).toBe(400)
     expect(JSON.parse(old.body).error).toBe('anonymize_removed')
-    expect((await app.db.prepare('SELECT status FROM pd_requests WHERE id = 1').get()).status).toBe('pending_unverified')
+    expect((await app.db.prepare('SELECT status FROM pd_requests WHERE id = 2').get()).status).toBe('pending_unverified')
   })
 
   it('удалять по требованию из карточки может только администратор', async () => {
@@ -2220,31 +2278,55 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
       return id
     }
 
-    it('без обращений дольше 3 лет — удаляется; с недавним обращением или доступом в кабинет — остаётся', async () => {
+    it('без обращений дольше 3 лет — удаляется; звонок в этом году или действующий тариф со сроком — остаётся (ADR-036)', async () => {
+      const touch = (id, type, happened, created = happened, winback = 0) => app.db.prepare(
+        'INSERT INTO interactions (contact_id, type, note, happened_at, created_at, updated_at, winback) VALUES (?, ?, \'\', ?, ?, ?, ?)',
+      ).run(id, type, happened, created, created, winback)
       const silent = await oldContact('Молчит')
-      const wrote = await oldContact('Писал в этом году')
-      await app.db.prepare("INSERT INTO interactions (contact_id, type, note, happened_at, created_at, updated_at) VALUES (?, 'call', '', '2026-03-01T10:00:00.000Z', ?, ?)").run(wrote, OLD, OLD)
-      const cabinet = await oldContact('Кабинет открыт')
+      const wrote = await oldContact('Звонил в этом году')
+      await touch(wrote, 'звонок', '2026-03-01T10:00:00.000Z')
+      // Заметка для себя и касание серии «вернуть клиента» — не обращение клиента: срок не продлевают.
+      const noted = await oldContact('Только заметка')
+      await touch(noted, 'заметка', '2026-03-01T10:00:00.000Z')
+      const winback = await oldContact('Серия возврата')
+      await touch(winback, 'сообщение', '2026-03-01T10:00:00.000Z', '2026-03-01T10:00:00.000Z', 1)
+      // Дата «когда было» из будущего относительно записи — берётся меньшая из двух.
+      const backdated = await oldContact('Дата впереди записи')
+      await touch(backdated, 'встреча', '2026-03-01T10:00:00.000Z', OLD)
+      // Бессрочная ссылка в кабинет больше не держит карточку (решение владельца 2026-12-14).
+      const cabinet = await oldContact('Ссылка без срока')
       await app.db.prepare("INSERT INTO client_links (contact_id, token_hash, created_at, kind) VALUES (?, 'h-1', ?, 'link')").run(cabinet, OLD)
+      // Действующий тариф с датой окончания — держит, хотя оформлен давно.
+      const tariff = await oldContact('Тариф на 5 лет')
+      await app.db.prepare("INSERT INTO entitlements (contact_id, project_id, plan, starts_on, expires_on, status, created_at, updated_at) VALUES (?, 1, 'pro', '2022-01-10', '2027-01-10', 'active', ?, ?)").run(tariff, OLD, OLD)
+      // Тариф без даты окончания (пакет) не держит.
+      const pack = await oldContact('Пакет без срока')
+      await app.db.prepare("INSERT INTO entitlements (contact_id, project_id, plan, starts_on, expires_on, status, created_at, updated_at) VALUES (?, 1, 'pack', '2022-01-10', NULL, 'active', ?, ?)").run(pack, OLD, OLD)
       const paid = await oldContact('Оплатил давно')
       await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: paid, title: 'Ремонт', stage: 'Оплачено', amount: 7000 }, headers: { cookie } })
       await app.db.prepare('UPDATE deals SET created_at = ?, closed_at = ? WHERE contact_id = ?').run(OLD, OLD, paid)
       const fresh = JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Новый' }, headers: { cookie } })).body).item.id
 
-      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 2, failed: 0 })
+      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 7, failed: 0, acts: 0, requests: 0 })
       const left = (await app.db.prepare('SELECT id FROM contacts ORDER BY id').all()).map((r) => r.id)
-      expect(left).toEqual([wrote, cabinet, fresh])
+      expect(left).toEqual([wrote, tariff, fresh])
       expect(await app.db.prepare('SELECT quarter, stage, deals FROM deal_totals').get()).toEqual({ quarter: '2022-Q1', stage: 'Оплачено', deals: 1 })
-      expect((await app.db.prepare("SELECT COUNT(*) c FROM audit_log WHERE detail LIKE 'удаление по сроку хранения%'").get()).c).toBe(2)
+      expect((await app.db.prepare("SELECT COUNT(*) c FROM audit_log WHERE detail LIKE 'удаление по сроку хранения%'").get()).c).toBe(7)
+      // Акт — один за сутки на все семь карточек, с их номерами и без имён.
+      const acts = await app.db.prepare('SELECT reason, cards, subject FROM destruction_acts').all()
+      expect(acts).toHaveLength(1)
+      expect(acts[0].reason).toBe('retention')
+      expect(JSON.parse(acts[0].cards).map((c) => c.id).sort((a, b) => a - b)).toEqual([silent, noted, winback, backdated, cabinet, pack, paid])
+      expect(acts[0].subject).toBe('')
       // повторный проход ничего не делает
-      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 0, failed: 0 })
+      expect(await app.runRetentionSweep({ today: '2026-12-13' })).toEqual({ anonymized: 0, expired: 0, failed: 0, acts: 0, requests: 0 })
     })
 
     it('карточки, обезличенные до ADR-035, удаляются уборкой; их сделки — в сводку', async () => {
       await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
       await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Пётр', contact: 'p@x.ru' } })
       await legacyAnonymize(1)
-      expect(await app.runRetentionSweep()).toEqual({ anonymized: 1, expired: 0, failed: 0 })
+      expect(await app.runRetentionSweep()).toEqual({ anonymized: 1, expired: 0, failed: 0, acts: 0, requests: 0 })
       expect((await app.db.prepare('SELECT id FROM contacts').all()).map((r) => r.id)).toEqual([2])
       expect((await app.db.prepare('SELECT deals FROM deal_totals').get()).deals).toBe(1)
     })
@@ -2415,14 +2497,37 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'marina@x.ru' } })
     await app.inject({ method: 'POST', url: '/api/pd-requests', payload: { contact: 'marina@x.ru', kind: 'delete' } })
     await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'new', verify_method: 'call' }, headers: { cookie } })
+    await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { note: 'адрес объекта: ул. Садовая, 5' }, headers: { cookie } })
     const res = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done', erase: true }, headers: { cookie } })
     expect(res.statusCode).toBe(200)
-    expect(JSON.parse(res.body)).toEqual({ ok: true, erased: true })
+    expect(JSON.parse(res.body)).toEqual({ ok: true, erased: true, actId: 1 })
     expect((await app.db.prepare('SELECT COUNT(*) c FROM contacts').get()).c).toBe(0)
     const row = await app.db.prepare('SELECT * FROM pd_requests WHERE id = 1').get()
-    expect(row).toMatchObject({ status: 'done', contact_id: null, requester: 'marina@x.ru', verified_method: 'call' })
+    // Закрыт: заметка стёрта (ADR-036), итог — «данные удалены»; вид, контакт и отметка о подтверждении — на месте.
+    expect(row).toMatchObject({ status: 'done', contact_id: null, requester: 'marina@x.ru', verified_method: 'call', outcome: 'erased', note: '' })
     expect(row.resolved_at).toBeTruthy()
     expect(row.erased_at).toBeTruthy()
+    expect(await app.db.prepare('SELECT reason, pd_request_id, subject FROM destruction_acts').get())
+      .toEqual({ reason: 'request_delete', pd_request_id: 1, subject: 'marina@x.ru' })
+  })
+
+  it('закрытие запроса без удаления: итог из списка, заметка стирается; неизвестный итог — 400 (ADR-036)', async () => {
+    await app.inject({ method: 'POST', url: '/api/crm/pd-requests', payload: { kind: 'access', requester: 'a@x.ru', note: 'просит выписку, дом на Садовой' }, headers: { cookie } })
+    const bad = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done', outcome: 'как-то так' }, headers: { cookie } })
+    expect(bad.statusCode).toBe(400)
+    expect(JSON.parse(bad.body).error).toBe('bad_outcome')
+    const ok = await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/1', payload: { status: 'done', outcome: 'provided' }, headers: { cookie } })
+    expect(ok.statusCode, ok.body).toBe(200)
+    expect(await app.db.prepare('SELECT status, outcome, note, requester FROM pd_requests WHERE id = 1').get())
+      .toEqual({ status: 'done', outcome: 'provided', note: '', requester: 'a@x.ru' })
+    // Отказ — тоже с итогом из списка; вернули в работу — итог сбрасывается.
+    await app.inject({ method: 'POST', url: '/api/crm/pd-requests', payload: { kind: 'delete', requester: 'b@x.ru', note: 'текст' }, headers: { cookie } })
+    await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/2', payload: { status: 'rejected', outcome: 'legal_hold' }, headers: { cookie } })
+    expect(await app.db.prepare('SELECT outcome, note FROM pd_requests WHERE id = 2').get()).toEqual({ outcome: 'legal_hold', note: '' })
+    await app.inject({ method: 'PATCH', url: '/api/crm/pd-requests/2', payload: { status: 'new' }, headers: { cookie } })
+    expect((await app.db.prepare('SELECT outcome FROM pd_requests WHERE id = 2').get()).outcome).toBe('')
+    const list = JSON.parse((await app.inject({ method: 'GET', url: '/api/crm/pd-requests', headers: { cookie } })).body)
+    expect(list.outcomes.erased).toBe('данные удалены')
   })
 
   it('на запрос «узнать, какие данные есть» удаление не срабатывает даже после подтверждения', async () => {
@@ -3339,18 +3444,31 @@ describe('журнал действий внутри транзакции не �
   it('снаружи транзакции журнал по-прежнему не ломает запрос', async () => {
     // Обратная сторона: для путей, где audit вызывается БЕЗ tx, потерянная строка
     // журнала не повод отменять операцию — это и было исходным решением, оно в силе.
-    // Пример такого пути — удаление: сама цепочка удаления идёт транзакцией, а запись
-    // в журнал делается уже после неё, на пуле. (Создание записи сюда больше не
-    // годится: оно тоже стало транзакционным ради барьера восстановления, и журнал
-    // там теперь обязан разделять судьбу вставки.)
-    await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Иванов' }, headers: { cookie } })
+    // Пример такого пути — удаление задачи: сама цепочка удаления идёт транзакцией, а запись
+    // в журнал делается уже после неё, на пуле. (Создание записи и удаление карточки сюда
+    // больше не годятся: они транзакционны, и журнал там обязан разделять судьбу операции.)
+    await app.inject({ method: 'POST', url: '/api/crm/tasks', payload: { title: 'Позвонить' }, headers: { cookie } })
     watch = watchPool(app.db.pool)
     watch.failOnce('INSERT INTO audit_log')
     const res = await app.inject({
-      method: 'DELETE', url: '/api/crm/contacts/1', headers: { cookie },
+      method: 'DELETE', url: '/api/crm/tasks/1', headers: { cookie },
     })
     expect(res.statusCode).toBe(200)
-    expect((await app.db.prepare('SELECT COUNT(*) c FROM contacts').get()).c).toBe(0)
+    expect((await app.db.prepare('SELECT COUNT(*) c FROM tasks').get()).c).toBe(0)
+  })
+
+  it('удаление карточки — с журналом и актом в одной транзакции: сбой журнала отменяет удаление (ADR-036)', async () => {
+    await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Иванов' }, headers: { cookie } })
+    watch = watchPool(app.db.pool)
+    watch.failOnce('INSERT INTO audit_log')
+    const res = await app.inject({ method: 'DELETE', url: '/api/crm/contacts/1', headers: { cookie } })
+    expect(res.statusCode).toBe(500)
+    // pg-mem откат не эмулирует — проверяем, что транзакция откатилась; на настоящем Postgres — и что всё на месте.
+    expect(watch.transactions().at(-1).includes('ROLLBACK'), 'транзакция обязана откатиться').toBe(true)
+    if (REAL_PG) {
+      expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM contacts').get()).c)).toBe(1)
+      expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM destruction_acts').get()).c)).toBe(0)
+    }
   })
 
   it('создание записи теперь тоже транзакционно — сбой журнала отменяет вставку', async () => {

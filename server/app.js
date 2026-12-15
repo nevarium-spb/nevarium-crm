@@ -8,7 +8,10 @@ import { withTransaction, resyncIdentitySequence, lockTablesForRestore, maintena
 import { hashPassword, verifyPassword, fakeVerifyDelay, verifyOrFake, signToken, verifyToken, reserveVerify, loginSucceeded, sleep, admitLoginRequest, releaseLoginRequest, SESSION_TTL_DAYS, MIN_PASSWORD_LENGTH, MIN_ADMIN_PASSWORD_LENGTH } from './auth.js'
 import { enqueue } from './telegram.js'
 import { registerNvizorRoutes, registerNvizorAdminRoutes, deleteNvizorFreeReportsForPhone } from './nvizor.js'
-import { registerEntitlementRoutes, deleteEntitlementsForContact, clientAccessFor } from './entitlements.js'
+import { registerEntitlementRoutes, deleteEntitlementsForContact } from './entitlements.js'
+import { loadSettings } from './settings.js'
+import { collectErasureFacts, recordErasure, appendActLog, actView, signAct, backupActs, restoreActsFromStorage, backfillActs,
+  expireActsAndRequests, ensureSignTasks, ACT_SIGN_METHODS } from './acts.js'
 import { registerYandexAuth, registerVkAuth } from './client-auth.js'
 import { createMailer } from './mailer.js'
 import { registerAccountRoutes, recordLogin } from './account.js'
@@ -653,9 +656,12 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // В лог процесса (а значит, в журнал платформы, который CRM не может почистить) — только вид действия: ни номера
     // записи, ни текста с номером карточки (ADR-034).
     app.log?.info?.({ user: req.user?.email, action, entity }, 'mutation')
+    // Возвращает { id, at } записи — акт об уничтожении копирует её в выгрузку из журнала (ADR-036); при сбое снаружи — null.
+    const at = now()
     try {
-      await runner.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at, contact_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(req.user?.id ?? null, req.user?.email ?? '', action, entity, id ?? null, trim(detail, 500), now(), contactId ?? null)
+      const info = await runner.prepare('INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, detail, created_at, contact_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
+        .run(req.user?.id ?? null, req.user?.email ?? '', action, entity, id ?? null, trim(detail, 500), at, contactId ?? null)
+      return { id: info?.lastInsertRowid ?? null, at }
     } catch (err) {
       // ВНУТРИ транзакции ошибку глушить НЕЛЬЗЯ — только снаружи. Разница не
       // стилистическая: в PostgreSQL любой упавший оператор переводит транзакцию в
@@ -669,6 +675,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       // не повод отменять сохранение контакта.
       if (runner !== db) throw err
       app.log?.warn?.(`audit: не удалось записать: ${err}`)
+      return null
     }
   }
 
@@ -758,6 +765,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     limitBytes: photoLimitBytes,
     // Общий фоновый проход раз в минуту: очистка и уведомления приёма этапа + очередь писем клиентам (выключена настройкой).
     extraSweep: async () => {
+      // Копии актов об уничтожении — в бакет (ADR-036): новые и изменённые, до 20 за проход.
+      try { await backupActs({ db, s3, now, log: app.log }) } catch (err) { app.log?.warn?.({ code: err?.code }, 'acts: backup pass failed') }
       await uploads.sweep()
       await runClientMailQueue(db, { mailer, now, mskToday, cabinetBaseUrl, audit, log: app.log })
     },
@@ -889,7 +898,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     },
     deals: { fields: ['contact_id', 'title', 'stage', 'amount', 'note', 'project_id', 'plan', 'invoice_channel', 'invoice_contact', 'channel'], required: ['contact_id', 'title'] },
     tasks: { fields: ['title', 'contact_id', 'deal_id', 'due_date', 'done'], required: ['title'] },
-    interactions: { fields: ['contact_id', 'deal_id', 'type', 'note', 'happened_at'], required: ['contact_id'] },
+    // winback — запись серии «вернуть клиента» (ADR-036): срок хранения не продлевает.
+    interactions: { fields: ['contact_id', 'deal_id', 'type', 'note', 'happened_at', 'winback'], required: ['contact_id'] },
   }
 
   // Проект есть только у сущностей-носителей заявки; задачи и взаимодействия
@@ -1077,6 +1087,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         data.project_id = pid
       }
       if (name === 'interactions') data.happened_at = data.happened_at || now()
+      if (name === 'interactions' && data.winback !== undefined) data.winback = data.winback ? 1 : 0
       const ts = now()
 
       // Создание — тоже под барьером обслуживания и одной транзакцией (найдено
@@ -1147,6 +1158,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         data.project_id = pid
       }
       if (name === 'tasks' && data.done !== undefined) data.done_at = data.done ? now() : null
+      if (name === 'interactions' && data.winback !== undefined) data.winback = data.winback ? 1 : 0
       const cols = Object.keys(data)
 
       // Ожидаемая версия — в само условие UPDATE, а не только в отдельную проверку.
@@ -1253,13 +1265,11 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         if (name === 'contacts') {
           const deals = (await tx.prepare('SELECT COUNT(*) c FROM deals WHERE contact_id = ?').get(id)).c
           if (Number(deals) > 0) { hasDeals = true; return }
-          // phone/email/messenger — ДО удаления: по ним находятся записи Free NVizor и осиротевшие слепки согласия.
-          const c = await tx.prepare('SELECT id, phone, email, messenger, project_id FROM contacts WHERE id = ?').get(id)
-          // Номер карточки в журнале действий стирается вместе с ней (ADR-034) — ДО удаления задач, ссылок и фото: по ним
-          // находятся записи журнала, написанные до появления audit_log.contact_id.
-          await scrubContactAudit(tx, id)
-          // Всё, что держится за карточку, — тем же кодом, что удаление по требованию (ADR-035); саму строку удаляет код ниже.
-          if (c) await deleteContactRows(tx, c, now())
+          // Удаление карточки сотрудником (спам, тест, ошибка) — тоже уничтожение ПДн: тем же путём, что по требованию и по
+          // сроку (ADR-035), и тоже с актом — суточным, причина «не нужны для целей обработки» (ADR-036, решение владельца
+          // 2026-12-14). Номер карточки в журнале стирается там же (ADR-034); запись журнала пишет eraseContact.
+          await eraseContact(id, req, tx, { reason: 'staff', detail: 'удаление карточки сотрудником' })
+          return
         }
         if (name !== 'contacts') auditContactId = (await tx.prepare(`SELECT contact_id FROM ${name} WHERE id = ?`).get(id))?.contact_id ?? null
         if (name === 'deals') {
@@ -1282,9 +1292,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         await tx.prepare(`DELETE FROM ${name} WHERE id = ?`).run(id)
       })
       if (hasDeals) return reply.code(409).send({ error: 'has_deals', hint: 'архивируйте контакт' })
-      // Удалённая карточка — запись без её номера (ADR-034): что удалено и когда, но не чья.
-      if (name === 'contacts') await audit(req, 'delete', name, null)
-      else await audit(req, 'delete', name, id, '', db, auditContactId)
+      // Удалённая карточка — запись без её номера (ADR-034) пишет eraseContact в своей транзакции, вместе с актом.
+      if (name !== 'contacts') await audit(req, 'delete', name, id, '', db, auditContactId)
       return { ok: true }
     })
   }
@@ -1423,15 +1432,16 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       db
         .prepare(`SELECT source, COUNT(*) n FROM contacts WHERE created_at >= ? AND archived = 0 ${pf('AND project_id = ?')} GROUP BY source ORDER BY n DESC`)
         .all(since, ...arg),
-      // Сводка сделок удалённых клиентов (ADR-035): входит в «Оплачено»/«Проиграно» и «всего сделок», но не в воронку
-      // открытых — открытых сделок у удалённого клиента больше нет. SUM(BIGINT) в pg — numeric (строка): Number() ниже.
-      db.prepare(`SELECT stage, SUM(deals) n, SUM(amount) sum FROM deal_totals ${pf('WHERE project_id = ?')} GROUP BY stage`).all(...arg),
+      // Сводка сделок удалённых клиентов (ADR-035): входит в число «Оплачено»/«Проиграно» и «всего сделок», но не в воронку
+      // открытых — открытых сделок у удалённого клиента больше нет. Сумм в сводке нет (ADR-036): рубли — только по текущим
+      // сделкам, erased — сколько из числа приходится на удалённых. SUM в pg — numeric (строка): Number() ниже.
+      db.prepare(`SELECT stage, SUM(deals) n FROM deal_totals ${pf('WHERE project_id = ?')} GROUP BY stage`).all(...arg),
     ])
     const erasedDeals = totals.reduce((a, r) => a + Number(r.n || 0), 0)
     const terminal = TERMINAL_STAGES.map((s) => {
       const live = closed.find((r) => r.stage === s)
-      const gone = totals.find((r) => r.stage === s)
-      return { stage: s, n: Number(live?.n || 0) + Number(gone?.n || 0), sum: Number(live?.sum || 0) + Number(gone?.sum || 0) }
+      const gone = Number(totals.find((r) => r.stage === s)?.n || 0)
+      return { stage: s, n: Number(live?.n || 0) + gone, sum: Number(live?.sum || 0), erased: gone }
     })
 
     return {
@@ -1492,11 +1502,11 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       contacts: ['suspicious', 'archived', 'anonymized_at', 'email_opt_out'],
       deals: ['closed_at', 'utm_source', 'utm_medium', 'utm_campaign', 'ref_host', 'landing'],
       tasks: ['done', 'done_at', 'winback_sequence_id'],
-      interactions: ['happened_at'],
+      interactions: ['happened_at', 'winback'],
     }
     // У таблиц вне ENTITIES нет конфига CRUD — перечисляем их колонки явно.
     const PLAIN_COLS = {
-      pd_requests: ['contact_id', 'kind', 'status', 'requester', 'note', 'source', 'project_id', 'due_date', 'resolved_at', 'resolved_by', 'verified_at', 'verified_by', 'verified_method', 'erased_at', 'created_at', 'updated_at'],
+      pd_requests: ['contact_id', 'kind', 'status', 'requester', 'note', 'source', 'project_id', 'due_date', 'resolved_at', 'resolved_by', 'verified_at', 'verified_by', 'verified_method', 'erased_at', 'outcome', 'created_at', 'updated_at'],
       audit_log: ['user_id', 'user_email', 'action', 'entity', 'entity_id', 'detail', 'created_at', 'contact_id'],
       consents: ['contact_id', 'deal_id', 'project_id', 'requester', 'version', 'text', 'text_truncated', 'accepted_at', 'created_at', 'provider', 'unlinked_at'],
       nvizor_free_reports: ['record_id', 'object_ref', 'client_name', 'phone_key', 'devices', 'locations', 'photo_hashes', 'used_at', 'created_at'],
@@ -1506,7 +1516,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         'parent_report_number', 'urgent', 'weekend', 'issued_at', 'created_at'],
       client_links: ['contact_id', 'token_hash', 'created_at', 'revoked_at', 'last_used_at', 'expires_on', 'kind', 'expires_at'],
       client_identities: ['contact_id', 'provider', 'subject', 'created_at', 'last_login_at'],
-      deal_totals: ['project_id', 'quarter', 'stage', 'deals', 'amount'],
+      deal_totals: ['project_id', 'quarter', 'stage', 'deals'],
       settings: ['key', 'value', 'updated_at', 'updated_by'],
     }
     const allowedCols = (n) =>
@@ -1629,6 +1639,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
           const allowed = allowedCols(n)
           const stmtCache = new Map()
           for (const row of rows) {
+            // Дамп v15 нёс суммы сводки (ADR-035) — их больше не храним (ADR-036): поле отбрасываем, а не отказываем.
+            if (n === 'deal_totals' && row && typeof row === 'object') delete row.amount
             const cols = Object.keys(row).filter((c) => c !== 'id')
             const unknown = cols.find((c) => !allowed.has(c))
             if (unknown) throw new Error(`неизвестное поле «${unknown}» в ${n}`)
@@ -1638,6 +1650,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
             // у сделки сохраняется, так что смысл не теряется — теряется только
             // авто-снятие напоминаний при возврате сделки в работу.
             if (n === 'tasks' && row.winback_sequence_id != null) row.winback_sequence_id = null
+            // Тип «другое» стал «заметкой» (ADR-036) — старый дамп не возвращает прежнее название.
+            if (n === 'interactions' && row.type === 'другое') row.type = 'заметка'
             const sig = cols.join(',')
             let stmt = stmtCache.get(sig)
             if (!stmt) {
@@ -1736,7 +1750,11 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       return reply.code(400).send({ error: 'bad_file', detail: String(err) })
     }
     await audit(req, 'import', 'all', 0)
-    return { ok: true, counts }
+    // Удаления, сделанные после снятия этого дампа, повторяются по актам (ADR-036): акты в дамп не входят и импортом не
+    // трогаются, карточка с тем же номером и временем создания — та самая, что уже удалена.
+    let replayed = null
+    try { replayed = await replayErasures() } catch (err) { app.log?.error?.({ code: err?.code }, 'import: replay of erasures failed') }
+    return { ok: true, counts, replayed }
   })
 
   app.get('/api/crm/contacts.csv', async (req, reply) => {
@@ -1894,6 +1912,22 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
   // звонок или сообщение на номер, ответ с адреса почты. 'manual' — только для
   // запроса, заведённого сотрудником вручную (разговор уже состоялся).
   const PD_VERIFY_METHODS = { call: 'звонок', message: 'сообщение на номер', email: 'ответ с почты' }
+  // Итог закрытого запроса — код из списка (ADR-036): при закрытии свободный текст (note) стирается — в нём могли оказаться
+  // адрес объекта и данные других людей; остаются вид, итог, контакт заявителя и отметка о подтверждении личности.
+  const PD_OUTCOMES = {
+    provided: 'сведения предоставлены',
+    corrected: 'данные исправлены',
+    erased: 'данные удалены',
+    stopped: 'обработка прекращена',
+    no_data: 'данных о заявителе нет',
+    not_verified: 'отказ: личность не подтверждена',
+    legal_hold: 'отказ: данные нужно хранить по закону',
+    duplicate: 'повторный запрос',
+    other: 'другое',
+  }
+  // Контакт заявителя из карточки — если в запросе его нет (запрос заведён по номеру карточки): после удаления карточки
+  // только он и скажет, чьи данные удалены (акт, п. 3 «б» приказа РКН № 179).
+  const contactOfCard = (c) => [c?.phone, c?.email, c?.messenger].map((v) => String(v || '').trim()).filter(Boolean).join(', ').slice(0, 300)
 
   // ---------- удаление карточки клиента (ADR-035, задание сайта 2026-12-13) ----------
   // Право на удаление исполняется удалением, а не обезличиванием: обезличенная карточка со сделками (сумма, даты, заголовок)
@@ -1908,22 +1942,22 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     return `${d.getUTCFullYear()}-Q${Math.floor(d.getUTCMonth() / 3) + 1}`
   }
 
-  // Сделки — в сводку: сначала суммируем в памяти (по ключу проект+квартал+стадия), потом одна запись на ключ.
-  // Демо-сделки не настоящие — их не считаем.
+  // Сделки — в сводку: сначала считаем в памяти (по ключу проект+квартал+стадия), потом одна запись на ключ. Только число
+  // сделок, без суммы (ADR-036, решение владельца 2026-12-14): в ячейке с одной оплатой сумма совпадала бы с документом об
+  // оплате, а укрупнение периода этого не лечит — следующая сделка снова может оказаться одна. Демо-сделки не считаем.
   async function addDealsToTotals(tx, deals) {
-    const sums = new Map()
+    const counts = new Map()
     for (const d of deals) {
       if (Number(d.demo)) continue
       const quarter = mskQuarter(TERMINAL_STAGES.includes(d.stage) && d.closed_at ? d.closed_at : d.created_at)
       const key = `${d.project_id}|${quarter}|${d.stage}`
-      const row = sums.get(key) || sums.set(key, { project_id: d.project_id, quarter, stage: d.stage, deals: 0, amount: 0 }).get(key)
+      const row = counts.get(key) || counts.set(key, { project_id: d.project_id, quarter, stage: d.stage, deals: 0 }).get(key)
       row.deals += 1
-      row.amount += Number(d.amount) || 0
     }
-    for (const r of sums.values()) {
-      await tx.prepare(`INSERT INTO deal_totals (project_id, quarter, stage, deals, amount) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (project_id, quarter, stage) DO UPDATE SET deals = deal_totals.deals + EXCLUDED.deals, amount = deal_totals.amount + EXCLUDED.amount`)
-        .run(r.project_id, r.quarter, r.stage, r.deals, r.amount)
+    for (const r of counts.values()) {
+      await tx.prepare(`INSERT INTO deal_totals (project_id, quarter, stage, deals) VALUES (?, ?, ?, ?)
+        ON CONFLICT (project_id, quarter, stage) DO UPDATE SET deals = deal_totals.deals + EXCLUDED.deals`)
+        .run(r.project_id, r.quarter, r.stage, r.deals)
     }
   }
 
@@ -1961,17 +1995,21 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
    * транзакций адаптер не поддерживает (db-adapter.js) — при parentTx работаем на нём, не открывая свою.
    * stillDue(tx, contact) — для удаления по сроку: перепроверка ВНУТРИ транзакции, под блокировкой строки (клиент мог
    * написать снова между отбором и удалением); false — карточку не трогаем.
+   * reason — причина для акта об уничтожении (ACT_REASONS в acts.js, ADR-036); pdRequest — { id, created_at, requester }
+   * запроса субъекта: по нему — отдельный акт с контактом из запроса, без него — суточный акт с одним номером карточки.
    */
-  async function eraseContact(contactId, req, parentTx = null, { detail = 'исполнение запроса субъекта ПДн: удаление', stillDue } = {}) {
+  async function eraseContact(contactId, req, parentTx = null, { detail = 'исполнение запроса субъекта ПДн: удаление', stillDue, reason = 'request_delete', pdRequest = null } = {}) {
     const run = async (tx) => {
       // Чтение — внутри транзакции и под блокировкой: во время восстановления дампа иначе решение принималось бы по
       // старым данным, а удаление шло бы по восстановленной строке с тем же id — по другому человеку.
-      const c = await tx.prepare('SELECT id, phone, email, messenger, project_id FROM contacts WHERE id = ? FOR UPDATE').get(contactId)
+      const c = await tx.prepare('SELECT * FROM contacts WHERE id = ? FOR UPDATE').get(contactId)
       if (!c) return null
       if (stillDue && !(await stillDue(tx, c))) return null
       const ts = now()
+      // Что о человеке есть — ДО удаления: категории ПДн и системы для акта (приказ РКН № 179, п. 3 «г», «е»).
+      const facts = await collectErasureFacts(tx, c)
       await scrubContactAudit(tx, c.id)
-      const deals = await tx.prepare('SELECT id, project_id, stage, amount, demo, created_at, closed_at FROM deals WHERE contact_id = ? FOR UPDATE').all(c.id)
+      const deals = await tx.prepare('SELECT id, project_id, stage, demo, created_at, closed_at FROM deals WHERE contact_id = ? FOR UPDATE').all(c.id)
       await addDealsToTotals(tx, deals)
       if (deals.length) {
         const ids = deals.map((d) => d.id)
@@ -1988,9 +2026,19 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       await deleteContactRows(tx, c, ts)
       await tx.prepare('DELETE FROM deals WHERE contact_id = ?').run(c.id)
       await tx.prepare('DELETE FROM contacts WHERE id = ?').run(c.id)
-      // Без номера карточки (ADR-034): что сделано и когда. Чей запрос исполнен — в самом запросе (pd_requests).
-      await audit(req, 'delete', 'contacts', null, `${detail}; сделок в сводку: ${deals.filter((d) => !Number(d.demo)).length}`, tx)
-      return { id: c.id, deals: deals.length }
+      // Акт об уничтожении (ADR-036) — в той же транзакции: удаление без акта не случается. Номер карточки и время её
+      // создания в акте — по ним CRM узнаёт эту карточку, если её вернёт восстановление базы (replayErasures).
+      const counted = deals.filter((d) => !Number(d.demo)).length
+      const actId = await recordErasure(tx, {
+        reason, actDate: mskToday(), pdRequest, ts, facts,
+        card: { id: c.id, created_at: c.created_at, deals: counted, files: facts.files },
+        destroyedBy: req.user?.id ? (req.user.name ? `${req.user.name} (${req.user.email})` : req.user.email) : 'CRM (автоматически)',
+      })
+      // Без номера карточки (ADR-034): что сделано и когда. Чей запрос исполнен — в самом запросе (pd_requests) и в акте.
+      const text = `${detail}; сделок в сводку: ${counted}; акт № ${actId}`
+      const entry = await audit(req, 'delete', 'contacts', null, text, tx)
+      await appendActLog(tx, actId, { at: entry?.at || ts, by: req.user?.email || 'system', action: 'удаление карточки клиента', detail: text }, ts)
+      return { id: c.id, deals: deals.length, actId }
     }
     return parentTx ? run(parentTx) : withMutation(run)
   }
@@ -1998,28 +2046,51 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
   // Системные удаления (по сроку хранения, остатки обезличивания) — от имени «system», как ночная уборка ссылок.
   const SYSTEM_REQ = { user: { id: null, email: 'system' } }
 
-  // Последнее обращение клиента — самая поздняя из дат: создание карточки, взаимодействие, создание или закрытие сделки,
-  // конец тарифа, вход и открытие кабинета, загрузка файла этапа. Даты сравниваются по первым 10 символам ('YYYY-MM-DD').
-  // Карточку с доступом в кабинет (clientAccessFor: действующий тариф или живая ссылка) по сроку не удаляем.
+  // Срок хранения — 3 года после последнего обращения клиента (ADR-035, правила — ADR-036, задание сайта 2026-12-14; политика
+  // перечисляет их списком, п. 6 ч. 7 ст. 14 152-ФЗ — меняя правило, меняй и текст политики через задание сайту).
+  // Последнее обращение — самая поздняя из дат:
+  //   - создание карточки;
+  //   - создание или закрытие сделки;
+  //   - звонок, встреча, письмо, сообщение (CONTACT_TYPES; не заметка и не запись серии «вернуть клиента») — меньшая из
+  //     «когда было» и «когда записано»: дата из будущего срок не продлевает;
+  //   - оформление тарифа, его окончание (у действующего) или отмена (у отменённого и зачтённого — дата отмены);
+  //   - проверка по тарифу, опубликованный отчёт (меньшая из даты события и даты записи);
+  //   - выдача ссылки в кабинет, вход в кабинет по ссылке, привязка и вход через Яндекс ID / VK ID;
+  //   - загрузка файлов клиентом.
+  // Даты сравниваются по первым 10 символам ('YYYY-MM-DD'). Очистку блокирует ТОЛЬКО действующий тариф со сроком
+  // (hasActiveTariff); бессрочная ссылка и тариф без даты окончания (пакет, разовая проверка) — нет.
   const RETENTION_YEARS = 3
+  const CONTACT_TYPES = ['звонок', 'встреча', 'письмо', 'сообщение']
   async function lastActivity(q, contactIds) {
     const res = new Map(contactIds.map((id) => [id, { last: '' }]))
     if (!contactIds.length) return res
     const marks = contactIds.map(() => '?').join(',')
+    const ids = contactIds
     const bump = (id, v) => { const r = res.get(Number(id)); const d = String(v || '').slice(0, 10); if (r && d > r.last) r.last = d }
-    for (const r of await q.prepare(`SELECT id, created_at FROM contacts WHERE id IN (${marks})`).all(...contactIds)) bump(r.id, r.created_at)
-    for (const r of await q.prepare(`SELECT contact_id, MAX(happened_at) v FROM interactions WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) bump(r.contact_id, r.v)
-    for (const r of await q.prepare(`SELECT contact_id, MAX(created_at) a, MAX(closed_at) b FROM deals WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) { bump(r.contact_id, r.a); bump(r.contact_id, r.b) }
-    for (const r of await q.prepare(`SELECT contact_id, MAX(expires_on) v FROM entitlements WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) bump(r.contact_id, r.v)
-    for (const r of await q.prepare(`SELECT contact_id, MAX(last_login_at) v FROM client_identities WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) bump(r.contact_id, r.v)
-    for (const r of await q.prepare(`SELECT contact_id, MAX(last_used_at) a, MAX(created_at) b FROM client_links WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) { bump(r.contact_id, r.a); bump(r.contact_id, r.b) }
-    for (const r of await q.prepare(`SELECT contact_id, MAX(created_at) v FROM upload_files WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...contactIds)) bump(r.contact_id, r.v)
+    const earlier = (a, b) => (!a ? b : !b ? a : String(a) < String(b) ? a : b)
+    for (const r of await q.prepare(`SELECT id, created_at FROM contacts WHERE id IN (${marks})`).all(...ids)) bump(r.id, r.created_at)
+    for (const r of await q.prepare(`SELECT contact_id, happened_at, created_at FROM interactions WHERE contact_id IN (${marks}) AND winback = 0
+      AND type IN (${CONTACT_TYPES.map(() => '?').join(',')})`).all(...ids, ...CONTACT_TYPES)) bump(r.contact_id, earlier(r.happened_at, r.created_at))
+    for (const r of await q.prepare(`SELECT contact_id, MAX(created_at) a, MAX(closed_at) b FROM deals WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...ids)) { bump(r.contact_id, r.a); bump(r.contact_id, r.b) }
+    for (const r of await q.prepare(`SELECT contact_id, status, created_at, expires_on, updated_at FROM entitlements WHERE contact_id IN (${marks})`).all(...ids)) {
+      bump(r.contact_id, r.created_at)
+      bump(r.contact_id, r.status === 'active' ? r.expires_on : earlier(r.expires_on, String(r.updated_at || '').slice(0, 10)))
+    }
+    for (const r of await q.prepare(`SELECT contact_id, issued_at, created_at FROM entitlement_checks WHERE contact_id IN (${marks})`).all(...ids)) bump(r.contact_id, earlier(r.issued_at, r.created_at))
+    for (const r of await q.prepare(`SELECT contact_id, published_at, created_at FROM reports WHERE contact_id IN (${marks})`).all(...ids)) bump(r.contact_id, earlier(r.published_at, r.created_at))
+    for (const r of await q.prepare(`SELECT contact_id, MAX(created_at) a, MAX(last_login_at) b FROM client_identities WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...ids)) { bump(r.contact_id, r.a); bump(r.contact_id, r.b) }
+    for (const r of await q.prepare(`SELECT contact_id, MAX(last_used_at) a, MAX(created_at) b FROM client_links WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...ids)) { bump(r.contact_id, r.a); bump(r.contact_id, r.b) }
+    for (const r of await q.prepare(`SELECT contact_id, MAX(created_at) v FROM upload_files WHERE contact_id IN (${marks}) GROUP BY contact_id`).all(...ids)) bump(r.contact_id, r.v)
     return res
   }
-  // Срок вышел: последнее обращение раньше порога и доступа в кабинет нет. Тот же вопрос — и при отборе, и под блокировкой.
+  // Действующий тариф со сроком: начался, не кончился, не отменён. Только он блокирует очистку по сроку (решение владельца
+  // 2026-12-14): бессрочная ссылка больше не защищает, тариф без даты окончания — тоже.
+  const hasActiveTariff = async (q, id, today) => Boolean(await q.prepare(`SELECT id FROM entitlements WHERE contact_id = ? AND status = 'active'
+    AND starts_on <= ? AND expires_on IS NOT NULL AND expires_on >= ?`).get(id, today, today))
+  // Срок вышел: последнее обращение раньше порога и действующего тарифа нет. Тот же вопрос — и при отборе, и под блокировкой.
   const retentionDue = async (q, id, cutoff, today) => {
     const a = (await lastActivity(q, [id])).get(id)
-    return Boolean(a) && a.last < cutoff && !(await clientAccessFor(q, id, today)).ok
+    return Boolean(a) && a.last < cutoff && !(await hasActiveTariff(q, id, today))
   }
   const retentionCutoff = (today) => `${Number(today.slice(0, 4)) - RETENTION_YEARS}${today.slice(4, 10)}`
 
@@ -2043,6 +2114,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     }
     for (const { id } of await db.prepare('SELECT id FROM contacts WHERE anonymized_at IS NOT NULL ORDER BY id').all()) {
       const r = await tryErase(id, SYSTEM_REQ, null, {
+        reason: 'legacy',
         detail: 'удаление карточки, обезличенной раньше (до перехода на удаление)',
         stillDue: async (tx) => Boolean((await tx.prepare('SELECT anonymized_at FROM contacts WHERE id = ?').get(id))?.anonymized_at),
       })
@@ -2056,18 +2128,140 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       const acts = await lastActivity(db, part)
       for (const id of part) {
         const a = acts.get(id)
-        if (!a || a.last >= cutoff || (await clientAccessFor(db, id, today)).ok) continue
+        if (!a || a.last >= cutoff || (await hasActiveTariff(db, id, today))) continue
         const r = await tryErase(id, SYSTEM_REQ, null, {
+          reason: 'retention',
           detail: `удаление по сроку хранения: ${RETENTION_YEARS} года после последнего обращения`,
           stillDue: (tx) => retentionDue(tx, id, cutoff, today),
         })
         if (r) expired++
       }
     }
-    if (anonymized || expired || failed) app.log?.info?.({ anonymized, expired, failed }, 'retention sweep')
-    return { anonymized, expired, failed }
+    // Акты и запросы ПДн старше 3 лет (ADR-036): акт — с даты уничтожения, запрос — с даты удаления данных или ответа.
+    let acts = 0
+    let requests = 0
+    try {
+      ({ acts, requests } = await expireActsAndRequests({ db, withMutation, now, cutoff }))
+    } catch (err) {
+      failed++
+      app.log?.error?.({ code: err.code }, 'retention: acts and requests cleanup failed')
+    }
+    if (anonymized || expired || failed || acts || requests) app.log?.info?.({ anonymized, expired, failed, acts, requests }, 'retention sweep')
+    return { anonymized, expired, failed, acts, requests }
   }
   app.decorate('runRetentionSweep', runRetentionSweep)
+  app.decorate('lastActivity', lastActivity)
+
+  // ---------- акты об уничтожении (ADR-036) ----------
+  const parseCards = (s) => { try { const v = JSON.parse(s || '[]'); return Array.isArray(v) ? v : [] } catch { return [] } }
+
+  /**
+   * Повтор удалений после восстановления базы (импорт JSON или бэкап Timeweb): карточка из акта с тем же номером и тем же
+   * временем создания — та самая, что уже удалена, её удаляем снова (суточный акт «повторное уничтожение»). Запрос из акта
+   * с тем же номером и временем создания, вернувшийся неисполненным, — отмечаем исполненным, как было. Только числа в лог.
+   */
+  async function replayErasures() {
+    const acts = await db.prepare('SELECT id, cards, pd_request_id, pd_request_created_at, created_at FROM destruction_acts ORDER BY id').all()
+    const cards = new Map()
+    for (const a of acts) for (const c of parseCards(a.cards)) if (Number.isInteger(c?.id) && c.created_at) cards.set(c.id, c.created_at)
+    let contacts = 0
+    let requests = 0
+    let failed = 0
+    const ids = [...cards.keys()]
+    for (let i = 0; i < ids.length; i += 200) {
+      const part = ids.slice(i, i + 200)
+      const rows = await db.prepare(`SELECT id, created_at FROM contacts WHERE id IN (${part.map(() => '?').join(',')})`).all(...part)
+      for (const r of rows) {
+        const id = Number(r.id)
+        if (r.created_at !== cards.get(id)) continue
+        try {
+          const res = await eraseContact(id, SYSTEM_REQ, null, {
+            reason: 'restore',
+            detail: 'повторное удаление после восстановления базы из копии',
+            stillDue: async (tx, c) => c.created_at === cards.get(Number(c.id)),
+          })
+          if (res) contacts++
+        } catch (err) {
+          failed++
+          app.log?.error?.({ code: err.code }, 'replay erase failed')
+        }
+      }
+    }
+    for (const a of acts) {
+      if (!a.pd_request_id || !a.pd_request_created_at) continue
+      await withMutation(async (tx) => {
+        const r = await tx.prepare('SELECT id, created_at, erased_at FROM pd_requests WHERE id = ? FOR UPDATE').get(a.pd_request_id)
+        if (!r || r.erased_at || r.created_at !== a.pd_request_created_at) return
+        await tx.prepare(`UPDATE pd_requests SET status = 'done', outcome = 'erased', note = '', contact_id = NULL, erased_at = ?,
+          resolved_at = COALESCE(resolved_at, ?), updated_at = ? WHERE id = ?`).run(a.created_at, a.created_at, now(), r.id)
+        requests++
+      })
+    }
+    await withMutation((tx) => ensureSignTasks(tx, now()))
+    if (contacts || requests || failed) app.log?.info?.({ contacts, requests, failed }, 'erasures replayed')
+    return { contacts, requests, failed }
+  }
+  app.decorate('replayErasures', replayErasures)
+
+  /** Старт (server/index.js): акты из копий в S3 → акты задним числом → повтор удалений. Сбой одного шага не держит другие. */
+  app.decorate('actsStartup', async () => {
+    const out = { restored: 0, backfilled: 0, replayed: null }
+    try {
+      out.restored = await restoreActsFromStorage({ db, s3, withMutation, now, log: app.log, resync: () => resyncIdentitySequence(db.pool, 'destruction_acts') })
+    } catch (err) { app.log?.error?.({ code: err?.code }, 'acts: restore from storage failed') }
+    try {
+      out.backfilled = await backfillActs({ db, withMutation, now, cutoff: retentionCutoff(mskToday()) })
+    } catch (err) { app.log?.error?.({ code: err?.code }, 'acts: backfill failed') }
+    try { out.replayed = await replayErasures() } catch (err) { app.log?.error?.({ code: err?.code }, 'acts: replay failed') }
+    return out
+  })
+  app.decorate('actsBackup', () => backupActs({ db, s3, now, log: app.log }))
+
+  app.get('/api/crm/acts', async (req, reply) => {
+    if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
+    const settings = await loadSettings(db)
+    const rows = await db.prepare('SELECT * FROM destruction_acts ORDER BY id DESC LIMIT 500').all()
+    return {
+      items: rows.map((r) => actView(r, settings)),
+      signMethods: ACT_SIGN_METHODS,
+      signerReady: Boolean(settings['act.operator'] && settings['act.address'] && settings['act.signer_name'] && settings['act.signer_position']),
+      storage: Boolean(s3?.configured),
+    }
+  })
+
+  app.get('/api/crm/acts/:id', async (req, reply) => {
+    if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
+    const id = Number(req.params.id)
+    if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_id' })
+    const row = await db.prepare('SELECT * FROM destruction_acts WHERE id = ?').get(id)
+    if (!row) return reply.code(404).send({ error: 'not_found' })
+    return { item: actView(row, await loadSettings(db)) }
+  })
+
+  app.post('/api/crm/acts/:id/sign', async (req, reply) => {
+    if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
+    const id = Number(req.params.id)
+    if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_id' })
+    const method = String(req.body?.method || '')
+    let result
+    await withMutation(async (tx) => {
+      result = await signAct(tx, id, method, req.user, await loadSettings(tx), now())
+      if (result.ok) await audit(req, 'sign', 'destruction_acts', id, `акт подписан ${ACT_SIGN_METHODS[method]}`, tx)
+    })
+    if (result.error) return reply.code(result.error === 'not_found' ? 404 : result.error === 'already_signed' ? 409 : 400).send({ error: result.error })
+    return { ok: true }
+  })
+
+  // Версии объектов в бакете (вопрос сайта 1, ADR-036): пока они не включены, удалённый файл не остаётся в бакете старой версией.
+  app.get('/api/crm/storage/versioning', async (req, reply) => {
+    if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
+    if (!s3?.configured || typeof s3.getVersioning !== 'function') return { configured: false, status: null }
+    try {
+      return { configured: true, status: await s3.getVersioning() }
+    } catch (err) {
+      return { configured: true, status: null, error: String(err?.code || 'error') }
+    }
+  })
 
   app.get('/api/crm/pd-requests', async (req) => {
     const status = trim(req.query?.status, 20)
@@ -2081,7 +2275,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         LEFT JOIN users u ON u.id = r.verified_by
         ${where} ORDER BY r.status IN ('new', 'pending_unverified') DESC, r.due_date, r.id DESC LIMIT 500`)
       .all(...args)
-    return { items, kinds: PD_REQUEST_KINDS, verifyMethods: PD_VERIFY_METHODS, today: mskToday() }
+    return { items, kinds: PD_REQUEST_KINDS, verifyMethods: PD_VERIFY_METHODS, outcomes: PD_OUTCOMES, today: mskToday() }
   })
 
   app.post('/api/crm/pd-requests', async (req, reply) => {
@@ -2144,6 +2338,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     if (b.anonymize !== undefined) return reply.code(400).send({ error: 'anonymize_removed' })
     if (b.erase === true && req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
     if (b.status !== undefined && !PD_STATUSES.includes(b.status)) return reply.code(400).send({ error: 'bad_input' })
+    if (b.outcome !== undefined && b.outcome !== '' && !Object.hasOwn(PD_OUTCOMES, String(b.outcome))) return reply.code(400).send({ error: 'bad_outcome' })
 
     // Отказ валидации ВНУТРИ транзакции — исключением, а не return: так транзакция
     // гарантированно откатывается, даже если в будущем перед проверкой появится
@@ -2258,10 +2453,14 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         }
       }
       if (b.note !== undefined) await tx.prepare('UPDATE pd_requests SET note = ?, updated_at = ? WHERE id = ?').run(trim(b.note, 1000), ts, id)
+      if (b.outcome !== undefined) await tx.prepare('UPDATE pd_requests SET outcome = ?, updated_at = ? WHERE id = ?').run(String(b.outcome), ts, id)
       if (b.status !== undefined) {
         const unresolved = b.status === 'new' || b.status === 'pending_unverified'
         await tx.prepare('UPDATE pd_requests SET status = ?, resolved_at = ?, resolved_by = ?, updated_at = ? WHERE id = ?')
           .run(b.status, unresolved ? null : ts, unresolved ? null : req.user.id, ts, id)
+        // Закрыт — свободный текст стирается (ADR-036): остаются вид, итог, контакт заявителя, отметка о подтверждении.
+        if (!unresolved) await tx.prepare("UPDATE pd_requests SET note = '' WHERE id = ?").run(id)
+        else await tx.prepare("UPDATE pd_requests SET outcome = '' WHERE id = ?").run(id)
         if (verifying) await tx.prepare('UPDATE pd_requests SET verified_at = ?, verified_by = ?, verified_method = ? WHERE id = ?').run(ts, req.user.id, b.verify_method, id)
         await audit(req, 'update', 'pd_requests', id, verifying ? `статус: ${b.status} · личность подтверждена: ${PD_VERIFY_METHODS[b.verify_method]}` : `статус: ${b.status}`, tx)
       }
@@ -2270,8 +2469,15 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       // {status:'new', erase:true} одним запросом). Запрос остаётся подтверждением
       // исполнения: contact_id обнуляет само удаление, здесь — отметка, когда удалено.
       if (b.erase === true) {
-        erased = await eraseContact(contactId, req, tx)
-        if (erased) await tx.prepare('UPDATE pd_requests SET erased_at = ?, updated_at = ? WHERE id = ?').run(ts, ts, id)
+        // Контакт заявителя — в запрос до удаления, если его там нет: акт называет человека по нему (ADR-036).
+        const card = await tx.prepare('SELECT phone, email, messenger FROM contacts WHERE id = ?').get(contactId)
+        const requester = String(row.requester || '').trim() || contactOfCard(card)
+        if (requester !== row.requester) await tx.prepare('UPDATE pd_requests SET requester = ? WHERE id = ?').run(requester, id)
+        erased = await eraseContact(contactId, req, tx, {
+          reason: row.kind === 'stop' ? 'request_stop' : 'request_delete',
+          pdRequest: { id, created_at: row.created_at, requester },
+        })
+        if (erased) await tx.prepare("UPDATE pd_requests SET erased_at = ?, outcome = 'erased', note = '', updated_at = ? WHERE id = ?").run(ts, ts, id)
       }
     })
     } catch (err) {
@@ -2280,18 +2486,40 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       if (err.pdFail) return reply.code(err.pdFail.code).send(err.pdFail.body)
       throw err
     }
-    return { ok: true, erased: Boolean(erased) }
+    return { ok: true, erased: Boolean(erased), actId: erased?.actId ?? null }
   })
 
   // Удаление по требованию прямо из карточки (ADR-035; было «Обезличить»): удаляет и карточку со сделками — сделки уходят
-  // в сводку. Основание (запрос субъекта) регистрируется на /crm/privacy, поэтому здесь — только admin.
+  // в сводку. Только admin. Само заводит исполненный запрос субъекта (ADR-036): вид — удалить или отзыв согласия, контакт
+  // заявителя — как он обратился (requester), без него — контакт из карточки; акт составляется по этому запросу.
   app.post('/api/crm/contacts/:id/erase', async (req, reply) => {
     if (req.user.role !== 'admin') return reply.code(403).send({ error: 'admin_only' })
     const id = Number(req.params.id)
     if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_input' })
-    const result = await eraseContact(id, req)
+    const b = req.body ?? {}
+    if (b.kind !== undefined && !['delete', 'stop'].includes(b.kind)) return reply.code(400).send({ error: 'bad_input' })
+    const kind = b.kind === 'stop' ? 'stop' : 'delete'
+    let result = null
+    let requestId = null
+    await withMutation(async (tx) => {
+      const c = await tx.prepare('SELECT id, phone, email, messenger, project_id FROM contacts WHERE id = ? FOR UPDATE').get(id)
+      if (!c) return
+      const ts = now()
+      const requester = trim(b.requester, 300) || contactOfCard(c)
+      const info = await tx.prepare(`INSERT INTO pd_requests (contact_id, kind, status, requester, note, source, project_id, due_date, resolved_at,
+        resolved_by, verified_at, verified_by, verified_method, outcome, created_at, updated_at)
+        VALUES (?, ?, 'done', ?, '', 'manual', ?, ?, ?, ?, ?, ?, 'manual', 'erased', ?, ?) RETURNING id`)
+        .run(c.id, kind, requester, c.project_id, addWorkdays(mskToday()), ts, req.user.id, ts, req.user.id, ts, ts)
+      requestId = info.lastInsertRowid
+      await audit(req, 'create', 'pd_requests', requestId, `${kind}: исполнен из карточки клиента`, tx)
+      result = await eraseContact(id, req, tx, {
+        reason: kind === 'stop' ? 'request_stop' : 'request_delete',
+        pdRequest: { id: requestId, created_at: ts, requester },
+      })
+      await tx.prepare('UPDATE pd_requests SET erased_at = ?, updated_at = ? WHERE id = ?').run(ts, ts, requestId)
+    })
     if (!result) return reply.code(404).send({ error: 'not_found' })
-    return { ok: true, deals: result.deals }
+    return { ok: true, deals: result.deals, requestId, actId: result.actId }
   })
 
   // ---------- слияние дублей контактов ----------

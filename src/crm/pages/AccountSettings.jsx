@@ -192,6 +192,35 @@ function PhotoUsage({ photos }) {
   )
 }
 
+/**
+ * Версии объектов в бакете (ADR-036, вопрос сайта 1): пока они выключены, удалённый файл клиента не остаётся в хранилище
+ * старой версией. CRM их не включает; включить можно только вручную в панели Timeweb, выключить потом уже нельзя — только
+ * приостановить, и накопленные версии останутся.
+ */
+function StorageVersioning() {
+  const [v, setV] = useState(null)
+  useEffect(() => { api('/crm/storage/versioning').then(setV).catch(() => setV({ configured: true, status: null, error: 'error' })) }, [])
+  if (!v || !v.configured) return null
+  if (v.status === '') return <div className="crm-cap">История версий файлов в хранилище: выключена — удалённые файлы не остаются в бакете. Так и должно быть.</div>
+  if (v.status === 'Enabled' || v.status === 'Suspended') {
+    return (
+      <div className="field-error" role="alert">
+        История версий файлов в хранилище: {v.status === 'Enabled' ? 'включена' : 'приостановлена'}. Удалённые файлы клиентов остаются в бакете
+        старыми версиями — это расходится с обещанием удалить данные. Выключить её нельзя, только приостановить; накопленные версии нужно
+        удалить вручную в панели Timeweb (Хранилище → бакет). Напишите разработчику.
+      </div>
+    )
+  }
+  return <div className="crm-cap">История версий файлов в хранилище: не удалось проверить. Проверьте вручную: Timeweb → Хранилище → бакет → Настройки — должно быть «История версий отключена».</div>
+}
+
+const ACT_LABELS = {
+  operator: ['Оператор (как в уведомлении в Роскомнадзор)', 'ИП Иванов Иван Иванович, ИНН 000000000000'],
+  address: ['Адрес оператора', 'г. Санкт-Петербург, …'],
+  signerName: ['Кто подписывает акты — ФИО', 'Иванов Иван Иванович'],
+  signerPosition: ['Должность подписывающего', 'индивидуальный предприниматель'],
+}
+
 function AdminSettingsTile({ mailAvailable }) {
   const [s, setS] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -203,7 +232,7 @@ function AdminSettingsTile({ mailAvailable }) {
     e.preventDefault()
     setBusy(true)
     try {
-      const res = await api('/crm/settings', { method: 'PATCH', body: { notify: s.notify, clientMail: s.clientMail, reminderDays: s.reminderDays, freeLinkDays: s.freeLinkDays } })
+      const res = await api('/crm/settings', { method: 'PATCH', body: { notify: s.notify, clientMail: s.clientMail, reminderDays: s.reminderDays, freeLinkDays: s.freeLinkDays, act: s.act } })
       setS((x) => ({ ...x, ...res }))
       toast('Настройки сохранены')
     } catch (err) {
@@ -247,8 +276,21 @@ function AdminSettingsTile({ mailAvailable }) {
           <input type="number" min="1" max="90" value={s.freeLinkDays} required onChange={(e) => setS({ ...s, freeLinkDays: e.target.value === '' ? '' : Number(e.target.value) })} />
         </label>
         <div className="crm-cap">Действует для новых ссылок; уже выданные сохраняют свой срок.</div>
+        <h3 style={{ margin: '10px 0 2px', fontSize: 14 }}>Акты об уничтожении персональных данных</h3>
+        <div className="crm-cap">
+          Реквизиты попадают в каждый акт (приказ Роскомнадзора № 179). Без них акт нельзя отметить подписанным. Пишите так же, как в
+          уведомлении в Роскомнадзор.
+        </div>
+        {Object.entries(ACT_LABELS).map(([key, [label, hint]]) => (
+          <label key={key}>
+            {label}
+            <input value={s.act?.[key] ?? ''} maxLength={300} placeholder={hint}
+              onChange={(e) => setS({ ...s, act: { ...s.act, [key]: e.target.value } })} />
+          </label>
+        ))}
         <h3 style={{ margin: '10px 0 2px', fontSize: 14 }}>Фото из заявок</h3>
         <PhotoUsage photos={s.photos} />
+        <StorageVersioning />
         {mailAvailable === false && <div className="crm-cap">Почта сервера (SMTP) не настроена: восстановление пароля и смена email по письму недоступны.</div>}
         <div className="crm-form-actions"><button type="submit" className="btn primary" disabled={busy}>{busy ? 'Сохраняем…' : 'Сохранить'}</button></div>
       </form>

@@ -42,6 +42,8 @@ export default function ContactCard({ user }) {
     return <><div className="skeleton" style={{ width: 220, height: 24 }} /><div className="tile"><div className="skeleton" /><div className="skeleton" /></div></>
 
   const { contact, deals, tasks, interactions } = card
+  // Открыты задачи серии «вернуть клиента» — новое действие по умолчанию отмечено как её касание (ADR-036).
+  const winbackOpen = tasks.some((t) => !t.done && t.winback_sequence_id)
 
   const archive = async () => {
     try {
@@ -61,7 +63,7 @@ export default function ContactCard({ user }) {
   }
 
   const remove = async () => {
-    if (!window.confirm(`Удалить контакт «${contact.name}» вместе с задачами и историей?`)) return
+    if (!window.confirm(`Удалить контакт «${contact.name}» вместе с задачами и историей?\n\nНа удаление составится акт об уничтожении данных (суточный) — его нужно подписать в «Права ПДн» → «Акты».`)) return
     try {
       await repo.remove('contacts', contact.id)
       toast('Контакт удалён')
@@ -73,17 +75,30 @@ export default function ContactCard({ user }) {
   }
 
   // Удаление по требованию клиента (152-ФЗ, ADR-035; раньше было обезличивание). Необратимо, поэтому
-  // подтверждение прямо перечисляет, что исчезнет, а что останется — владелец не программист.
+  // подтверждение прямо перечисляет, что исчезнет, а что останется — владелец не программист. Сервер сам заводит
+  // исполненный запрос субъекта и акт об уничтожении (ADR-036) — здесь спрашиваем только то, что нужно для них.
   const erase = async () => {
+    const kind = window.confirm(
+      'Клиент отозвал согласие на обработку данных?\n\n'
+      + 'ОК — да, отозвал согласие.\nОтмена — нет, просто просит удалить данные.'
+    ) ? 'stop' : 'delete'
+    const fromCard = [contact.phone, contact.email, contact.messenger].filter(Boolean).join(', ')
+    const requester = window.prompt(
+      'Как клиент обратился с требованием? Укажите телефон, почту или ник, с которого пришло обращение.\n'
+      + 'Это попадёт в запрос и акт об уничтожении — по нему видно, чьи данные удалены.',
+      fromCard,
+    )
+    if (requester === null) return
     if (!window.confirm(
       `Удалить все данные клиента «${contact.name}» по его требованию?\n\n`
       + 'Будут удалены: карточка, сделки, действия и переписка, задачи, согласия, фото и файлы, тарифы и ссылки в кабинет.\n'
-      + 'Останутся: суммы сделок в итогах главной (проект, квартал, стадия — без имени и номеров) и запись в журнале без номера карточки.\n\n'
+      + 'Останутся: число сделок в итогах главной (проект, квартал, стадия — без имени, номеров и сумм), запрос с контактом '
+      + 'заявителя, акт об уничтожении (его нужно подписать: «Права ПДн» → «Акты») и запись в журнале без номера карточки.\n\n'
       + 'Отменить это будет НЕЛЬЗЯ.'
     )) return
     try {
-      await api(`/crm/contacts/${contact.id}/erase`, { method: 'POST' })
-      toast('Данные клиента удалены')
+      const res = await api(`/crm/contacts/${contact.id}/erase`, { method: 'POST', body: { kind, requester: requester.trim() } })
+      toast(res?.actId ? `Данные клиента удалены. Составлен акт № ${res.actId} — подпишите его в «Права ПДн»` : 'Данные клиента удалены')
       navigate('/crm/contacts')
     } catch (err) {
       if (err.data?.error === 'admin_only') toast('Удалять по требованию может только администратор', 'error')
@@ -111,7 +126,7 @@ export default function ContactCard({ user }) {
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button className="btn" onClick={() => setModal({ entity: 'contacts', initial: contact })}>Изменить</button>
-          <button className="btn" onClick={() => setModal({ entity: 'interactions', initial: { contact_id: contact.id } })}>+ Действие</button>
+          <button className="btn" onClick={() => setModal({ entity: 'interactions', initial: { contact_id: contact.id, winback: winbackOpen ? 1 : 0 } })}>+ Действие</button>
           <button className="btn" onClick={() => setModal({ entity: 'tasks', initial: { contact_id: contact.id } })}>+ Задача</button>
           <button className="btn" onClick={() => setModal({ entity: 'deals', initial: { contact_id: contact.id } })}>+ Сделка</button>
           <button className="btn" onClick={archive}>{contact.archived ? 'Из архива' : 'В архив'}</button>
@@ -121,7 +136,7 @@ export default function ContactCard({ user }) {
             </button>
           )}
           {isAdmin && (
-            <button className="btn danger" onClick={erase} title="Исполнить требование клиента об удалении данных (152-ФЗ): карточка и сделки удаляются, суммы остаются в итогах">
+            <button className="btn danger" onClick={erase} title="Исполнить требование клиента об удалении данных (152-ФЗ): карточка и сделки удаляются, в итогах остаётся только число сделок; составляется акт">
               Удалить по требованию
             </button>
           )}
@@ -221,7 +236,7 @@ export default function ContactCard({ user }) {
                   break-word — на случай длинных ссылок в переписке. */}
               <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                 {e.kind === 'interaction'
-                  ? `${e.item.type[0].toUpperCase()}${e.item.type.slice(1)}${e.item.note ? ` — ${e.item.note}` : ''}`
+                  ? `${e.item.type[0].toUpperCase()}${e.item.type.slice(1)}${Number(e.item.winback) ? ' (серия «вернуть клиента»)' : ''}${e.item.note ? ` — ${e.item.note}` : ''}`
                   : `Задача: ${e.item.title}${e.item.done ? ' ✓' : ''}`}
                 <span className="act-time">{relTime(e.at)}</span>
               </div>

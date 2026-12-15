@@ -9,6 +9,7 @@ import Contacts from './pages/Contacts.jsx'
 import ContactCard from './pages/ContactCard.jsx'
 import Tasks from './pages/Tasks.jsx'
 import Privacy from './pages/Privacy.jsx'
+import ActPage from './pages/ActPage.jsx'
 import NvizorFree from './pages/NvizorFree.jsx'
 import Analytics from './pages/Analytics.jsx'
 import Settings from './pages/Settings.jsx'
@@ -54,6 +55,7 @@ function CrmMain() {
         <Route path="contacts/:id" element={<ContactCard user={me} />} />
         <Route path="tasks" element={<Tasks />} />
         <Route path="privacy" element={<Privacy user={me} />} />
+        <Route path="privacy/acts/:id" element={<ActPage user={me} />} />
         <Route path="nvizor-free" element={<NvizorFree user={me} />} />
         <Route path="analytics" element={<Analytics user={me} />} />
         <Route path="settings" element={<Settings user={me} />} />

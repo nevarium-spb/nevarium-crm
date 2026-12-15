@@ -109,7 +109,9 @@ describe('удаление контакта стирает номер карто
     expect(await traces(c.id)).toEqual([])
     // Ни одна запись не удалена; добавилась только запись об удалении — без номера.
     expect(Number((await one('SELECT COUNT(*) c FROM audit_log')).c)).toBe(before + 1)
-    expect(await one("SELECT entity_id, contact_id, detail FROM audit_log WHERE action = 'delete' AND entity = 'contacts'")).toEqual({ entity_id: null, contact_id: null, detail: '' })
+    // Удаление сотрудником — тоже с актом (ADR-036): номер акта в записи, номера карточки нет.
+    expect(await one("SELECT entity_id, contact_id, detail FROM audit_log WHERE action = 'delete' AND entity = 'contacts'"))
+      .toEqual({ entity_id: null, contact_id: null, detail: 'удаление карточки сотрудником; сделок в сводку: 0; акт № 1' })
     expect(await one("SELECT detail, entity_id FROM audit_log WHERE entity = 'client_identities'")).toEqual({ detail: 'Яндекс ID привязан из кабинета: контакт #—', entity_id: null })
     expect((await all("SELECT entity_id FROM audit_log WHERE entity = 'tasks'")).map((r) => r.entity_id)).toEqual([null, null])
     // Чужое не тронуто: «#<id>0» — другой номер, и записи другой карточки на месте.
@@ -137,9 +139,9 @@ describe('удаление по требованию стирает номер �
     expect(await traces(c.id)).toEqual([])
     expect((await all("SELECT entity_id, contact_id FROM audit_log WHERE entity = 'deals'")).every((r) => r.entity_id === null && r.contact_id === null)).toBe(true)
     expect(await one("SELECT entity_id, contact_id, detail FROM audit_log WHERE action = 'delete' AND entity = 'contacts'"))
-      .toEqual({ entity_id: null, contact_id: null, detail: 'исполнение запроса субъекта ПДн: удаление; сделок в сводку: 1' })
+      .toEqual({ entity_id: null, contact_id: null, detail: 'исполнение запроса субъекта ПДн: удаление; сделок в сводку: 1; акт № 1' })
     expect(await one('SELECT id FROM deals WHERE id = ?', deal.id)).toBeFalsy()
-    expect(await one('SELECT stage, deals, amount FROM deal_totals')).toEqual({ stage: 'Переговоры', deals: 1, amount: 1000 })
+    expect(await one('SELECT stage, deals FROM deal_totals')).toEqual({ stage: 'Переговоры', deals: 1 })
   })
 
   it('запрос субъекта ПДн: запись о нём сохраняет номер запроса — это подтверждение исполнения', async () => {
@@ -186,7 +188,7 @@ describe('дамп', () => {
   it('v14 несёт audit_log.contact_id, импорт своего экспорта его сохраняет', async () => {
     const c = await contact()
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(15)
+    expect(dump.version).toBe(16)
     expect(dump.audit_log.find((r) => r.entity === 'contacts').contact_id).toBe(c.id)
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)
     expect(await one("SELECT contact_id FROM audit_log WHERE entity = 'contacts' AND action = 'create'")).toEqual({ contact_id: c.id })
