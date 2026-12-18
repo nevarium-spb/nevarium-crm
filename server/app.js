@@ -12,7 +12,7 @@ import { registerEntitlementRoutes, deleteEntitlementsForContact, closeBindingCo
 import { loadSettings } from './settings.js'
 import { collectErasureFacts, recordErasure, appendActLog, actView, signAct, backupActs, restoreActsFromStorage, backfillActs,
   expireActsAndRequests, ensureSignTasks, ACT_SIGN_METHODS, performerOf, actLogEntry, destroyBindings, destroyFreeRecord, loadActUsers,
-  FREE_KEEP_YEARS, PROVIDER_TITLES, freeRecordDate } from './acts.js'
+  FREE_KEEP_YEARS, PROVIDER_TITLES, freeRecordDate, recordDestruction, dealCategories, SYSTEM_CRM, SYSTEM_S3 } from './acts.js'
 import { registerYandexAuth, registerVkAuth } from './client-auth.js'
 import { createMailer } from './mailer.js'
 import { registerAccountRoutes, recordLogin } from './account.js'
@@ -894,7 +894,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
   // ---------- generic CRUD ----------
   const ENTITIES = {
     contacts: {
-      fields: ['name', 'company', 'phone', 'email', 'messenger', 'note', 'source', 'suspicious', 'archived', 'project_id', 'email_opt_out'],
+      fields: ['name', 'company', 'phone', 'email', 'messenger', 'note', 'source', 'suspicious', 'archived', 'project_id', 'email_opt_out', 'no_contact'],
       required: ['name'],
     },
     deals: { fields: ['contact_id', 'title', 'stage', 'amount', 'note', 'project_id', 'plan', 'invoice_channel', 'invoice_contact', 'channel'], required: ['contact_id', 'title'] },
@@ -923,8 +923,11 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     const run = async (q) => {
       const deal = await q.prepare('SELECT contact_id FROM deals WHERE id = ?').get(dealId)
       if (!deal) return null
+      // Отметка «просил не связываться» и запись о согласии (ADR-038) — до всего остального: при них серии нет никогда.
+      const blocked = await winbackBlock(q, deal.contact_id)
+      if (blocked) return { blocked }
       const active = await q.prepare("SELECT id FROM winback_sequences WHERE deal_id = ? AND status = 'active'").get(dealId)
-      if (active) return active.id
+      if (active) return { seqId: active.id }
 
       const ts = now()
       const seqRes = await q
@@ -937,7 +940,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       for (const step of WINBACK_STEPS) {
         await insert.run(step.title, deal.contact_id, dealId, mskToday(step.days), seqId, ts, ts, userId ?? null)
       }
-      return seqId
+      return { seqId }
     }
     return parentTx ? run(parentTx) : withMutation(run)
   }
@@ -961,6 +964,75 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       return removed
     }
     return parentTx ? run(parentTx) : withMutation(run)
+  }
+
+  /**
+   * Можно ли заводить серию «вернуть клиента» по карточке (ADR-038, задание сайта 2026-12-16):
+   * - 'no_contact' — на карточке отметка «просил не связываться» (отзыв согласия в части уточнений, ч. 2 ст. 9 и ч. 5 ст. 21
+   *   152-ФЗ); пока она стоит — ни по одной сделке клиента;
+   * - 'no_consent' — нет записи о согласии с заявки: строки consents с accepted_at и пустым provider (форма сайта или чат;
+   *   provider — согласие на привязку Яндекс ID / VK ID, к заявке оно не относится). Решение владельца 16.12: серия — только
+   *   по карточкам, где согласие записано;
+   * - null — можно.
+   */
+  async function winbackBlock(q, contactId) {
+    const c = await q.prepare('SELECT no_contact FROM contacts WHERE id = ?').get(contactId)
+    if (!c) return 'no_consent'
+    if (Number(c.no_contact)) return 'no_contact'
+    const consent = await q.prepare("SELECT 1 AS ok FROM consents WHERE contact_id = ? AND accepted_at IS NOT NULL AND provider = '' LIMIT 1").get(contactId)
+    return consent ? null : 'no_consent'
+  }
+
+  const WINBACK_BLOCK_TEXT = {
+    no_contact: 'клиент просил не связываться',
+    no_consent: 'согласия на обработку нет — уточнять нельзя',
+  }
+
+  /**
+   * Удаление строки сделки со всем, что держится за неё (сотрудником и повтор после восстановления базы, ADR-038): серии
+   * возврата (внешний ключ), фото заявки (очередь удаления объектов S3), окно фото; задачи, история и согласия остаются у
+   * карточки — рвётся только ссылка на сделку.
+   */
+  async function purgeDealRows(tx, id) {
+    // Серии возврата ссылаются на сделку внешним ключом — без этой уборки удаление сделки упало бы на FOREIGN KEY.
+    await tx.prepare('DELETE FROM tasks WHERE winback_sequence_id IN (SELECT id FROM winback_sequences WHERE deal_id = ?)').run(id)
+    await tx.prepare('DELETE FROM winback_sequences WHERE deal_id = ?').run(id)
+    // Фото этой заявки уходят вместе с ней (ADR-022: «удаляются вместе с заявкой»).
+    await queuePhotoDeletion(tx, { dealId: id }, now())
+    await tx.prepare('DELETE FROM lead_intake WHERE deal_id = ?').run(id)
+    await tx.prepare('UPDATE tasks SET deal_id = NULL WHERE deal_id = ?').run(id)
+    // История по контакту сохраняется («Действия по контакту сохранятся» в окне подтверждения) — только рвём ссылку. Без
+    // этого сделка с записью о повторной заявке (interactions.deal_id) не удалялась: 500 по внешнему ключу
+    // interactions_deal_id_fkey (найдено при проверке удаления фото на настоящем Postgres).
+    await tx.prepare('UPDATE interactions SET deal_id = NULL WHERE deal_id = ?').run(id)
+    // Согласие живёт независимо от сделки (contact_id — основная связь) — только рвём ставшую невалидной ссылку.
+    await tx.prepare('UPDATE consents SET deal_id = NULL WHERE deal_id = ?').run(id)
+    await tx.prepare('DELETE FROM deals WHERE id = ?').run(id)
+  }
+
+  /** Остановить все активные серии клиента (по всем его сделкам): открытые задачи удаляются, выполненные остаются историей. */
+  async function stopContactWinback(q, contactId, status = 'declined') {
+    const active = await q.prepare("SELECT id FROM winback_sequences WHERE contact_id = ? AND status = 'active' ORDER BY id FOR UPDATE").all(contactId)
+    let removed = 0
+    const ts = now()
+    for (const seq of active) {
+      removed += (await q.prepare('DELETE FROM tasks WHERE winback_sequence_id = ? AND done = 0').run(seq.id)).changes
+      await q.prepare('UPDATE winback_sequences SET status = ?, finished_at = ? WHERE id = ?').run(status, ts, seq.id)
+    }
+    return removed
+  }
+
+  /**
+   * Поставить отметку «просил не связываться» (ADR-038): отметка в диалоге «Проиграно», кнопка «Не актуально / просил не
+   * связываться» в задаче серии. Заодно останавливает серии по другим сделкам клиента. Журнал — с номером карточки седьмым
+   * аргументом (ADR-034), только если отметка действительно поставлена сейчас.
+   */
+  async function setNoContact(tx, req, contactId, why) {
+    if (!contactId) return 0
+    const res = await tx.prepare('UPDATE contacts SET no_contact = 1, updated_at = ? WHERE id = ? AND no_contact = 0').run(now(), contactId)
+    const removed = await stopContactWinback(tx, contactId)
+    if (res.changes) await audit(req, 'no_contact_set', 'contacts', contactId, `отметка «просил не связываться»: ${why}${removed ? `; снято задач других серий: ${removed}` : ''}`, tx, contactId)
+    return removed
   }
 
   // Кеш origins проектов в памяти — /api/leads и /api/pd-requests, ЕДИНСТВЕННЫЕ
@@ -1089,6 +1161,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       }
       if (name === 'interactions') data.happened_at = data.happened_at || now()
       if (name === 'interactions' && data.winback !== undefined) data.winback = data.winback ? 1 : 0
+      if (name === 'contacts' && data.no_contact !== undefined) data.no_contact = Number(data.no_contact) ? 1 : 0
       const ts = now()
 
       // Создание — тоже под барьером обслуживания и одной транзакцией (найдено
@@ -1160,6 +1233,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       }
       if (name === 'tasks' && data.done !== undefined) data.done_at = data.done ? now() : null
       if (name === 'interactions' && data.winback !== undefined) data.winback = data.winback ? 1 : 0
+      if (name === 'contacts' && data.no_contact !== undefined) data.no_contact = Number(data.no_contact) ? 1 : 0
       const cols = Object.keys(data)
 
       // Ожидаемая версия — в само условие UPDATE, а не только в отдельную проверку.
@@ -1224,12 +1298,19 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
           if (data.stage === LOST_STAGE) {
             // «Клиент сказал, что задача не актуальна, или просил не связываться» (задание сайта 2026-12-15) — серию не
             // заводим: уточнять уже нечего, а звонить после такого ответа — против воли клиента.
+            // Отметка ставится и на карточку (ADR-038): серия не запустится и по другим сделкам клиента, пока он сам не
+            // оставит новую заявку или сотрудник не снимет отметку по его просьбе.
+            const contactId = data.contact_id ?? locked.contact_id ?? null
             if (req.body?.noContact === true) {
-              await audit(req, 'winback_skip', 'deals', id, 'серия «вернуть клиента» не запущена: задача не актуальна или клиент просил не связываться', tx, locked.contact_id ?? null)
-              winback = { skipped: true }
+              await audit(req, 'winback_skip', 'deals', id, 'серия «вернуть клиента» не запущена: задача не актуальна или клиент просил не связываться', tx, contactId)
+              await setNoContact(tx, req, contactId, 'отмечено в диалоге «Проиграно»')
+              winback = { skipped: true, reason: 'no_contact' }
             } else {
-              const seqId = await startWinback(id, req.user.id, req.body?.lostReason, tx)
-              if (seqId) winback = { started: true, tasks: WINBACK_STEPS.length }
+              const res = await startWinback(id, req.user.id, req.body?.lostReason, tx)
+              if (res?.blocked) {
+                await audit(req, 'winback_skip', 'deals', id, `серия «вернуть клиента» не запущена: ${WINBACK_BLOCK_TEXT[res.blocked]}`, tx, contactId)
+                winback = { skipped: true, reason: res.blocked }
+              } else if (res?.seqId) winback = { started: true, tasks: WINBACK_STEPS.length }
             }
           } else if (locked.stage === LOST_STAGE) {
             const removed = await cancelWinback(id, tx)
@@ -1239,6 +1320,16 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
           const res = await applyUpdate(tx)
           if (expected && res.changes !== 1) { conflict = true; return }
           await audit(req, 'update', name, id, undefined, tx, name === 'contacts' ? id : (data.contact_id ?? locked.contact_id ?? null))
+          // Отметку «просил не связываться» сотрудник ставит или снимает в карточке (ADR-038) — отдельной записью журнала:
+          // снятие допустимо только по просьбе клиента, и это должно быть видно.
+          if (name === 'contacts' && data.no_contact !== undefined && data.no_contact !== Number(locked.no_contact ?? 0)) {
+            if (data.no_contact) {
+              const removed = await stopContactWinback(tx, id)
+              await audit(req, 'no_contact_set', 'contacts', id, `отметка «просил не связываться» поставлена сотрудником${removed ? `; снято задач серии: ${removed}` : ''}`, tx, id)
+            } else {
+              await audit(req, 'no_contact_cleared', 'contacts', id, 'отметка «просил не связываться» снята сотрудником по просьбе клиента', tx, id)
+            }
+          }
         }
       })
       if (notFound) return reply.code(404).send({ error: 'not_found' })
@@ -1264,6 +1355,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       let hasDeals = false
       // Чья карточка — для записи журнала (ADR-034): у сделки, задачи и взаимодействия — их контакт, читаем до удаления.
       let auditContactId = null
+      // Сделку журнал записывает внутри транзакции, вместе с актом (ADR-038).
+      let audited = false
       // Вся цепочка удаления — ОДНОЙ транзакцией (независимая проверка, раунд 26):
       // раньше это были отдельные db.prepare().run() подряд — сбой посреди (диск,
       // прерывание процесса) мог оставить контакт удалённым, а его consents — нет
@@ -1281,27 +1374,35 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         }
         if (name !== 'contacts') auditContactId = (await tx.prepare(`SELECT contact_id FROM ${name} WHERE id = ?`).get(id))?.contact_id ?? null
         if (name === 'deals') {
-          // Серии возврата ссылаются на сделку внешним ключом — без этой уборки
-          // удаление сделки упало бы на FOREIGN KEY.
-          await tx.prepare('DELETE FROM tasks WHERE winback_sequence_id IN (SELECT id FROM winback_sequences WHERE deal_id = ?)').run(id)
-          await tx.prepare('DELETE FROM winback_sequences WHERE deal_id = ?').run(id)
-          // Фото этой заявки уходят вместе с ней (ADR-022: «удаляются вместе с заявкой»).
-          await queuePhotoDeletion(tx, { dealId: id }, now())
-          await tx.prepare('DELETE FROM lead_intake WHERE deal_id = ?').run(id)
-          await tx.prepare('UPDATE tasks SET deal_id = NULL WHERE deal_id = ?').run(id)
-          // История по контакту сохраняется («Действия по контакту сохранятся» в окне подтверждения) — только
-          // рвём ссылку. Без этого сделка с записью о повторной заявке (interactions.deal_id) не удалялась: 500
-          // по внешнему ключу interactions_deal_id_fkey (найдено при проверке удаления фото на настоящем Postgres).
-          await tx.prepare('UPDATE interactions SET deal_id = NULL WHERE deal_id = ?').run(id)
-          // Согласие живёт независимо от сделки (contact_id — основная связь) — только
-          // рвём ставшую невалидной ссылку, тем же приёмом, что и у tasks.deal_id выше.
-          await tx.prepare('UPDATE consents SET deal_id = NULL WHERE deal_id = ?').run(id)
+          // Удаление сделки сотрудником — уничтожение ПДн (ADR-038, решение владельца 2026-12-16): со сделкой уходят текст первой
+          // заявки, тариф, контакт для счёта, сумма, источник и фото заявки (с координатами). Суточный акт, причина deal_staff;
+          // демо-сделки — без акта (это не данные клиента). Читаем ДО удаления: дата сделки и карточки для сверки после
+          // восстановления базы (replayErasures), было ли фото.
+          const deal = await tx.prepare('SELECT id, contact_id, created_at, demo FROM deals WHERE id = ? FOR UPDATE').get(id)
+          if (deal && !Number(deal.demo)) {
+            const ts = now()
+            const photos = Number((await tx.prepare('SELECT COUNT(*) AS n FROM lead_photos WHERE deal_id = ?').get(id))?.n ?? 0)
+            const owner = deal.contact_id ? await tx.prepare('SELECT created_at FROM contacts WHERE id = ?').get(deal.contact_id) : null
+            const categories = dealCategories({ photos })
+            const actId = await recordDestruction(tx, {
+              reason: 'deal_staff', actDate: mskToday(), ts, performer: performerOf(req), categories,
+              systems: photos ? [SYSTEM_CRM, SYSTEM_S3] : [SYSTEM_CRM],
+              item: { kind: 'deal', id: Number(deal.id), created_at: deal.created_at, contact_id: deal.contact_id ?? null,
+                contact_created_at: owner?.created_at ?? null, erased_at: ts, categories },
+            })
+            const text = `удаление сделки сотрудником; акт № ${actId}`
+            const entry = await audit(req, 'delete', 'deals', id, text, tx, deal.contact_id ?? null)
+            await appendActLog(tx, actId, actLogEntry(req, 'удаление сделки', `сделка № ${deal.id}${photos ? `, фото заявки: ${photos}` : ''}; акт № ${actId}`, entry?.at || ts), ts)
+            audited = true
+          }
+          await purgeDealRows(tx, id)
+          return
         }
         await tx.prepare(`DELETE FROM ${name} WHERE id = ?`).run(id)
       })
       if (hasDeals) return reply.code(409).send({ error: 'has_deals', hint: 'архивируйте контакт' })
       // Удалённая карточка — запись без её номера (ADR-034) пишет eraseContact в своей транзакции, вместе с актом.
-      if (name !== 'contacts') await audit(req, 'delete', name, id, '', db, auditContactId)
+      if (name !== 'contacts' && !audited) await audit(req, 'delete', name, id, '', db, auditContactId)
       return { ok: true }
     })
   }
@@ -1324,9 +1425,22 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       const del = await tx.prepare('DELETE FROM tasks WHERE winback_sequence_id = ? AND done = 0 AND id <> ?').run(seq.id, t.id)
       await tx.prepare("UPDATE winback_sequences SET status = 'declined', finished_at = ? WHERE id = ?").run(ts, seq.id)
       await audit(req, 'winback_decline', 'tasks', t.id, `серия «вернуть клиента» остановлена: задача не актуальна или клиент просил не связываться; снято задач: ${del.changes}`, tx, t.contact_id ?? null)
-      out = { code: 200, body: { ok: true, removed: del.changes } }
+      // Отметка на карточке (ADR-038): серия не запустится снова — ни по этой сделке, ни по другим сделкам клиента.
+      const other = await setNoContact(tx, req, t.contact_id, 'кнопка «Не актуально / просил не связываться» в задаче серии')
+      out = { code: 200, body: { ok: true, removed: del.changes + other } }
     })
     return reply.code(out.code).send(out.body)
+  })
+
+  // Диалог «Проиграно» заранее показывает, будет ли серия (ADR-038): «клиент просил не связываться» или «согласия на обработку
+  // нет — уточнять нельзя». Только чтение; окончательно решает startWinback в той же транзакции, что и смена стадии.
+  app.get('/api/crm/deals/:id/winback-check', async (req, reply) => {
+    const id = Number(req.params.id)
+    if (!Number.isInteger(id)) return reply.code(400).send({ error: 'bad_id' })
+    const deal = await db.prepare('SELECT contact_id FROM deals WHERE id = ?').get(id)
+    if (!deal) return reply.code(404).send({ error: 'not_found' })
+    const reason = await winbackBlock(db, deal.contact_id)
+    return { allowed: !reason, reason, text: reason ? WINBACK_BLOCK_TEXT[reason] : '' }
   })
 
   app.get('/api/crm/contacts/:id', async (req, reply) => {
@@ -1537,7 +1651,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     }
     // У таблиц вне ENTITIES нет конфига CRUD — перечисляем их колонки явно.
     const PLAIN_COLS = {
-      pd_requests: ['contact_id', 'kind', 'status', 'requester', 'note', 'source', 'project_id', 'due_date', 'resolved_at', 'resolved_by', 'verified_at', 'verified_by', 'verified_method', 'erased_at', 'outcome', 'created_at', 'updated_at'],
+      pd_requests: ['contact_id', 'kind', 'status', 'requester', 'note', 'source', 'project_id', 'due_date', 'resolved_at', 'resolved_by', 'verified_at', 'verified_by', 'verified_method', 'erased_at', 'outcome', 'free_phone', 'created_at', 'updated_at'],
       audit_log: ['user_id', 'user_email', 'action', 'entity', 'entity_id', 'detail', 'created_at', 'contact_id'],
       consents: ['contact_id', 'deal_id', 'project_id', 'requester', 'version', 'text', 'text_truncated', 'accepted_at', 'created_at', 'provider', 'unlinked_at'],
       nvizor_free_reports: ['record_id', 'object_ref', 'client_name', 'phone_key', 'devices', 'locations', 'photo_hashes', 'used_at', 'created_at'],
@@ -2277,6 +2391,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // Привязки входа и записи NVizor Free из актов (ADR-037): та же строка (номер И время создания) вернулась — удаляем снова.
     let bindings = 0
     let free = 0
+    let dealsReplayed = 0
     for (const a of acts) {
       for (const c of parseCards(a.cards)) {
         try {
@@ -2304,6 +2419,26 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
               await appendActLog(tx, actId, actLogEntry(SYSTEM_REQ, 'удаление записи NVizor Free', text, entry?.at || ts), ts)
               free++
             })
+          } else if (c?.kind === 'deal' && Number.isInteger(c.id) && c.created_at) {
+            // Сделка, удалённая сотрудником (ADR-038), вернулась с восстановлением — та же (номер И время создания) удаляется снова.
+            await withMutation(async (tx) => {
+              const d = await tx.prepare('SELECT id, contact_id, created_at FROM deals WHERE id = ? FOR UPDATE').get(c.id)
+              if (!d || d.created_at !== c.created_at) return
+              const ts = now()
+              const photos = Number((await tx.prepare('SELECT COUNT(*) AS n FROM lead_photos WHERE deal_id = ?').get(d.id))?.n ?? 0)
+              const categories = dealCategories({ photos })
+              const owner = d.contact_id ? await tx.prepare('SELECT created_at FROM contacts WHERE id = ?').get(d.contact_id) : null
+              const actId = await recordDestruction(tx, {
+                reason: 'restore', actDate: mskToday(), ts, categories, systems: photos ? [SYSTEM_CRM, SYSTEM_S3] : [SYSTEM_CRM],
+                item: { kind: 'deal', id: Number(d.id), created_at: d.created_at, contact_id: d.contact_id ?? null,
+                  contact_created_at: owner?.created_at ?? null, erased_at: ts, categories },
+              })
+              await purgeDealRows(tx, d.id)
+              const text = `повторное удаление сделки после восстановления базы из копии; акт № ${actId}`
+              const entry = await audit(SYSTEM_REQ, 'delete', 'deals', d.id, text, tx, d.contact_id ?? null)
+              await appendActLog(tx, actId, actLogEntry(SYSTEM_REQ, 'удаление сделки', text, entry?.at || ts), ts)
+              dealsReplayed++
+            })
           }
         } catch (err) {
           failed++
@@ -2312,8 +2447,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       }
     }
     await withMutation((tx) => ensureSignTasks(tx, now()))
-    if (contacts || requests || bindings || free || failed) app.log?.info?.({ contacts, requests, bindings, free, failed }, 'erasures replayed')
-    return { contacts, requests, bindings, free, failed }
+    if (contacts || requests || bindings || free || dealsReplayed || failed) app.log?.info?.({ contacts, requests, bindings, free, deals: dealsReplayed, failed }, 'erasures replayed')
+    return { contacts, requests, bindings, free, deals: dealsReplayed, failed }
   }
   app.decorate('replayErasures', replayErasures)
 
@@ -2383,13 +2518,17 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     const where = PD_STATUSES.includes(status) ? 'WHERE r.status = ?' : ''
     const args = where ? [status] : []
     const items = await db
-      .prepare(`SELECT r.*, c.name contact_name, c.anonymized_at, p.display_name project_name, u.name verified_by_name
+      .prepare(`SELECT r.*, c.name contact_name, c.anonymized_at, p.display_name project_name, p.slug project_slug, u.name verified_by_name
         FROM pd_requests r
         LEFT JOIN contacts c ON c.id = r.contact_id
         LEFT JOIN projects p ON p.id = r.project_id
         LEFT JOIN users u ON u.id = r.verified_by
         ${where} ORDER BY r.status IN ('new', 'pending_unverified') DESC, r.due_date, r.id DESC LIMIT 500`)
       .all(...args)
+    // Сколько записей NVizor Free привязано к запросу (ADR-038): для строки «записи NVizor Free: N».
+    for (const r of items) {
+      if (r.free_phone) r.free_count = Number((await db.prepare('SELECT COUNT(*) AS n FROM nvizor_free_reports WHERE phone_key = ?').get(r.free_phone))?.n ?? 0)
+    }
     return { items, kinds: PD_REQUEST_KINDS, verifyMethods: PD_VERIFY_METHODS, outcomes: PD_OUTCOMES, today: mskToday() }
   })
 
@@ -2500,6 +2639,27 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       }
       contactChanged = contactId !== row.contact_id
     }
+    // Записи NVizor Free без карточки (ADR-038, задание сайта 2026-12-16): человек, у которого в CRM нет карточки, а есть только
+    // записи бесплатной проверки. Привязка — по ключу телефона (nvizorPhoneKey), только в запросе проекта Визора, только если
+    // записи с этим телефоном есть и карточки с ним нет (иначе записи живут и удаляются с карточкой — привяжите карточку).
+    // Карточка и записи NVizor в одном запросе не сочетаются: удаление идёт либо одним путём, либо другим.
+    let freePhone = String(row.free_phone || '')
+    let freeChanged = false
+    if (b.free_phone !== undefined) {
+      const raw = b.free_phone === null ? '' : String(b.free_phone)
+      freePhone = raw.trim() ? nvizorPhoneKey(raw) : ''
+      if (raw.trim() && !freePhone) fail(400, { error: 'bad_phone' })
+      if (freePhone) {
+        if (row.project_id !== (await resolveProjectId('nevarium-vizor'))) fail(400, { error: 'free_wrong_project' })
+        const n = Number((await tx.prepare('SELECT COUNT(*) AS n FROM nvizor_free_reports WHERE phone_key = ?').get(freePhone))?.n ?? 0)
+        if (!n) fail(400, { error: 'no_free_records' })
+        if ((await contactPhoneKeys(tx)).has(freePhone)) fail(400, { error: 'free_has_card' })
+      }
+      freeChanged = freePhone !== String(row.free_phone || '')
+    }
+    if (contactId && freePhone) fail(400, { error: 'contact_and_free' })
+    // Сменили, о ком запрос (карточка или телефон записей NVizor), — прежнее подтверждение личности было про другого.
+    const targetChanged = contactChanged || freeChanged
     // done/erase сверяются с `row.verified_at` — фактом, который НЕЛЬЗЯ обнулить
     // никаким последующим PATCH статуса, а не с текущим `status`. Независимая
     // проверка нашла обход прежней версии (гейт «status ≠ pending_unverified»):
@@ -2512,7 +2672,7 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // если contact_id меняют В ЭТОМ ЖЕ запросе (contactChanged), старая верификация
     // была про ДРУГОГО человека — независимая проверка поймала именно это: привязать
     // «проверенный» запрос к чужому контакту и тут же обезличить его одним PATCH.
-    if (b.status === 'done' && (contactChanged || !row.verified_at)) fail(400, { error: 'not_verified' })
+    if (b.status === 'done' && (targetChanged || !row.verified_at)) fail(400, { error: 'not_verified' })
     // «Подтвердить личность» (переход в new из pending_unverified) без привязанного
     // контакта бессмысленен и опасен: подтверждать личность полагается по каналу ИЗ
     // КАРТОЧКИ в CRM, а без contactId такой карточки просто нет. Отклонить (rejected)
@@ -2526,18 +2686,20 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
     // не исполнить никогда — независимая проверка поймала эту дыру. С effectiveStatus
     // relink+verify одним запросом становится тем же легитимным действием, что и
     // самая первая привязка контакта («привязать и тут же подтвердить — можно»).
-    const invalidatesVerification = contactChanged && Boolean(row.verified_at)
+    const invalidatesVerification = targetChanged && Boolean(row.verified_at)
     const effectiveStatus = invalidatesVerification ? 'pending_unverified' : row.status
     const verifying = b.status === 'new' && effectiveStatus === 'pending_unverified'
-    if (verifying && !contactId) fail(400, { error: 'no_contact' })
+    if (verifying && !contactId && !freePhone) fail(400, { error: 'no_contact' })
+    // Без карточки подтверждают по телефону записи NVizor (другого контакта у CRM нет): звонком или сообщением, не почтой.
+    if (verifying && !contactId && freePhone && !['call', 'message'].includes(String(b.verify_method))) fail(400, { error: 'verify_method_required' })
     // Обезличивание — только по явному запросу и только для «удалить»/«прекратить»:
     // на «узнать, какие данные есть» стирать ничего не надо. pending_unverified:
     // публичная форма не подтверждает личность отправителя — им может быть кто
     // угодно, знающий контакт жертвы (ADR-015, сценарий атаки в ТЗ сайта: чужой
     // email/телефон + kind=delete по умолчанию).
     if (b.erase === true) {
-      if (contactChanged || !row.verified_at) fail(400, { error: 'not_verified' })
-      if (!contactId) fail(400, { error: 'no_contact' })
+      if (targetChanged || !row.verified_at) fail(400, { error: 'not_verified' })
+      if (!contactId && !freePhone) fail(400, { error: 'no_contact' })
       if (!['delete', 'stop'].includes(row.kind)) fail(400, { error: 'kind_not_erasable' })
     }
     // Подтверждение личности обязано сказать, КАК его получили — иначе отметка
@@ -2567,6 +2729,12 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
           await tx.prepare("UPDATE pd_requests SET verified_at = NULL, verified_by = NULL, verified_method = '', status = 'pending_unverified' WHERE id = ?").run(id)
         }
       }
+      if (b.free_phone !== undefined) {
+        await tx.prepare('UPDATE pd_requests SET free_phone = ?, updated_at = ? WHERE id = ?').run(freePhone, ts, id)
+        if (freeChanged && row.verified_at) {
+          await tx.prepare("UPDATE pd_requests SET verified_at = NULL, verified_by = NULL, verified_method = '', status = 'pending_unverified' WHERE id = ?").run(id)
+        }
+      }
       if (b.note !== undefined) await tx.prepare('UPDATE pd_requests SET note = ?, updated_at = ? WHERE id = ?').run(trim(b.note, 1000), ts, id)
       if (b.outcome !== undefined) await tx.prepare('UPDATE pd_requests SET outcome = ?, updated_at = ? WHERE id = ?').run(String(b.outcome), ts, id)
       if (b.status !== undefined) {
@@ -2574,7 +2742,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         await tx.prepare('UPDATE pd_requests SET status = ?, resolved_at = ?, resolved_by = ?, updated_at = ? WHERE id = ?')
           .run(b.status, unresolved ? null : ts, unresolved ? null : req.user.id, ts, id)
         // Закрыт — свободный текст стирается (ADR-036): остаются вид, итог, контакт заявителя, отметка о подтверждении.
-        if (!unresolved) await tx.prepare("UPDATE pd_requests SET note = '' WHERE id = ?").run(id)
+        // Телефон записей NVizor — тоже (ADR-038): что именно удалено, записано в акте.
+        if (!unresolved) await tx.prepare("UPDATE pd_requests SET note = '', free_phone = '' WHERE id = ?").run(id)
         else await tx.prepare("UPDATE pd_requests SET outcome = '' WHERE id = ?").run(id)
         if (verifying) await tx.prepare('UPDATE pd_requests SET verified_at = ?, verified_by = ?, verified_method = ? WHERE id = ?').run(ts, req.user.id, b.verify_method, id)
         await audit(req, 'update', 'pd_requests', id, verifying ? `статус: ${b.status} · личность подтверждена: ${PD_VERIFY_METHODS[b.verify_method]}` : `статус: ${b.status}`, tx)
@@ -2583,7 +2752,29 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       // этого PATCH обязаны быть одной атомарной операцией (см. комментарий выше о
       // {status:'new', erase:true} одним запросом). Запрос остаётся подтверждением
       // исполнения: contact_id обнуляет само удаление, здесь — отметка, когда удалено.
-      if (b.erase === true) {
+      if (b.erase === true && !contactId) {
+        // Только записи NVizor Free (ADR-038): все записи с этим телефоном — с причиной запроса и одним актом запроса.
+        // Карточка с этим телефоном могла появиться после привязки — тогда записи удаляются с ней, а не здесь.
+        if ((await contactPhoneKeys(tx)).has(freePhone)) fail(400, { error: 'free_has_card' })
+        const rows = await tx.prepare('SELECT * FROM nvizor_free_reports WHERE phone_key = ? ORDER BY id FOR UPDATE').all(freePhone)
+        if (!rows.length) fail(400, { error: 'no_free_records' })
+        const requester = String(row.requester || '').trim() || `+7${freePhone}`
+        if (requester !== row.requester) await tx.prepare('UPDATE pd_requests SET requester = ? WHERE id = ?').run(requester, id)
+        const reason = row.kind === 'stop' ? 'request_stop' : 'request_delete'
+        let actId = null
+        for (const r of rows) {
+          actId = await destroyFreeRecord(tx, {
+            row: r, reason, req, ts, actDate: mskToday(),
+            pdRequest: actId ? null : { id, created_at: row.created_at, requester }, intoAct: actId,
+          })
+        }
+        // В журнал — только число записей и номер акта (как при удалении сотрудником); номера записей — в выгрузке акта.
+        const entry = await audit(req, 'delete', 'nvizor_free_reports', null, `удаление записей NVizor Free по запросу ПДн; записей: ${rows.length}; акт № ${actId}`, tx)
+        const full = `удаление по запросу ПДн № ${id}: ${rows.map((r) => `запись CRM № ${r.id} (record ${r.record_id})`).join(', ')}; акт № ${actId}`
+        await appendActLog(tx, actId, actLogEntry(req, 'удаление записей NVizor Free', full, entry?.at || ts), ts)
+        await tx.prepare("UPDATE pd_requests SET erased_at = ?, outcome = 'erased', note = '', free_phone = '', updated_at = ? WHERE id = ?").run(ts, ts, id)
+        erased = { actId }
+      } else if (b.erase === true) {
         // Контакт заявителя — в запрос до удаления, если его там нет: акт называет человека по нему (ADR-036).
         const card = await tx.prepare('SELECT phone, email, messenger FROM contacts WHERE id = ?').get(contactId)
         const requester = String(row.requester || '').trim() || contactOfCard(card)
@@ -2717,13 +2908,15 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
       if (kept.length) noteParts.push(`Другие данные объединённой карточки #${dropId} — ${kept.join('; ')}`)
       const ts = now()
       await tx.prepare(`UPDATE contacts SET company = ?, phone = ?, email = ?, messenger = ?, note = ?,
-        archived = ?, suspicious = ?, email_opt_out = ?, updated_at = ? WHERE id = ?`)
+        archived = ?, suspicious = ?, email_opt_out = ?, no_contact = ?, updated_at = ? WHERE id = ?`)
         .run(patch.company ?? keep.company ?? '', patch.phone ?? keep.phone ?? '', patch.email ?? keep.email ?? '',
           patch.messenger ?? keep.messenger ?? '', noteParts.filter(Boolean).join('\n'),
           // в архиве остаётся, только если в архиве были обе; «подозрительный» — только если были обе;
           // отказ от писем — если отказалась хоть одна карточка (человек просил не писать — это нельзя потерять)
           keep.archived && drop.archived ? 1 : 0, keep.suspicious && drop.suspicious ? 1 : 0,
-          Number(keep.email_opt_out) || Number(drop.email_opt_out) ? 1 : 0, ts, keepId)
+          Number(keep.email_opt_out) || Number(drop.email_opt_out) ? 1 : 0,
+          // «просил не связываться» (ADR-038) — по тому же правилу: просьбу одной из карточек нельзя потерять при слиянии
+          Number(keep.no_contact) || Number(drop.no_contact) ? 1 : 0, ts, keepId)
 
       // Записи журнала слитой карточки переходят к оставшейся (ADR-034) — ДО удаления дублей отчётов и привязок ниже: по
       // ним находятся записи, написанные до появления audit_log.contact_id. Иначе удаление оставшейся их бы не нашло.
@@ -2748,6 +2941,8 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         const res = await tx.prepare(`UPDATE ${table} SET contact_id = ? WHERE contact_id = ?`).run(keepId, dropId)
         if (res?.changes) moved[table] = res.changes
       }
+      // Переехавшие серии «вернуть клиента» не должны жить при отметке «просил не связываться» (ADR-038).
+      if (Number(keep.no_contact) || Number(drop.no_contact)) await stopContactWinback(tx, keepId)
       await tx.prepare('DELETE FROM contacts WHERE id = ?').run(dropId)
       // В журнале — только номера и счётчики, без персональных данных.
       await audit(req, 'merge', 'contacts', keepId, `слита карточка #${dropId}: ${Object.entries(moved).map(([t, n]) => `${t} ${n}`).join(', ') || 'без связанных записей'}`, tx, keepId)
@@ -3142,6 +3337,13 @@ export async function buildApp({ dbConfig, secret = 'dev-secret', secure = true,
         for (const seq of seqs) {
           await tx.prepare('DELETE FROM tasks WHERE winback_sequence_id = ? AND done = 0').run(seq.id)
           await tx.prepare("UPDATE winback_sequences SET status = 'cancelled', finished_at = ? WHERE id = ?").run(ts, seq.id)
+        }
+        // Клиент сам оставил новую заявку — отметка «просил не связываться» снимается (ADR-038, задание сайта 2026-12-16).
+        // Только у заявки без пометки «подозрительная»: снять чужую просьбу, зная лишь телефон человека, не должно быть
+        // просто; сотрудник снимет её в карточке, если заявка настоящая.
+        if (!suspicious) {
+          const cleared = await tx.prepare('UPDATE contacts SET no_contact = 0, updated_at = ? WHERE id = ? AND no_contact = 1').run(ts, cid)
+          if (cleared.changes) await audit(SYSTEM_REQ, 'no_contact_cleared', 'contacts', cid, 'отметка «просил не связываться» снята: клиент сам оставил новую заявку', tx, cid)
         }
         inner = { contactId: cid, dealId, repeat: true, returned: seqs.length > 0 }
       }

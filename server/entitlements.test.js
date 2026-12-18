@@ -4,7 +4,7 @@ import { newDb } from 'pg-mem'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { buildApp, mskToday } from './app.js'
 import { hashPassword, resetThrottle } from './auth.js'
-import { now } from './db.js'
+import { now, renameTariffReminderTasks } from './db.js'
 import { evaluateCheck, computeOffer, runEntitlementReminders, purgeExpiredClientLinks, addDays, addYearInclusive, workdaysAfter } from './entitlements.js'
 import { withTransaction, maintenanceBarrier } from './db-adapter.js'
 import { EXTRAS, rub } from './shared/plans.js'
@@ -520,7 +520,7 @@ describe('152-ФЗ, дамп, напоминания', () => {
   it('экспорт → импорт сохраняет тарифы; старый дамп без них их чистит и не падает на FK', async () => {
     await seeded()
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(16)
+    expect(dump.version).toBe(17)
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)
     expect(await counts()).toEqual({ entitlements: 1, entitlement_checks: 1, client_links: 1 })
     const old = { ...dump, version: 5 }
@@ -540,11 +540,30 @@ describe('152-ФЗ, дамп, напоминания', () => {
     const task = await app.db.prepare('SELECT title, contact_id FROM tasks').get()
     expect(task).toMatchObject({ contact_id: id })
     expect(task.title).toContain('Объект помесячно')
+    // Только напомнить дату окончания, без предложения продлить (ADR-038, задание сайта 2026-12-16); одна задача на срок.
+    expect(task.title).toBe('Напомнить клиенту дату окончания тарифа «Объект помесячно» (до 08.11.2026)')
+    expect(task.title).not.toMatch(/продл/i)
+    expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM tasks').get()).c)).toBe(1)
     expect(queued).toHaveLength(1)
     expect(queued[0].payload.text).not.toMatch(/Иван|921|555/)
     // Без номера карточки (ADR-034): ссылка — на «Задачи», где задача о продлении с именем клиента.
     expect(queued[0].payload.text).toContain('https://crm.example/crm/tasks')
     expect(queued[0].payload.text).not.toContain('/crm/contacts')
+  })
+
+  it('старые задачи «Продлить тариф …» переименовываются при старте; закрытые и чужие — нет (ADR-038)', async () => {
+    const id = await vizorClient()
+    const ins = (title, done) => app.db.prepare('INSERT INTO tasks (title, contact_id, done, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(title, id, done, now(), now())
+    await ins('Продлить тариф «Объект помесячно» (до 08.11.2026) — связаться с клиентом', 0)
+    await ins('Продлить тариф «Ремонт» (до 09.10.2027) — связаться с клиентом', 1)
+    await ins('Продлить тариф вручную', 0)
+    expect(await renameTariffReminderTasks(app.db)).toBe(1)
+    expect(await renameTariffReminderTasks(app.db)).toBe(0)
+    expect((await app.db.prepare('SELECT title FROM tasks ORDER BY id').all()).map((t) => t.title)).toEqual([
+      'Напомнить клиенту дату окончания тарифа «Объект помесячно» (до 08.11.2026)',
+      'Продлить тариф «Ремонт» (до 09.10.2027) — связаться с клиентом',
+      'Продлить тариф вручную',
+    ])
   })
 
   it('напоминание у пакета — за 30 дней', async () => {

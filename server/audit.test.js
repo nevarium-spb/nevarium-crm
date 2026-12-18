@@ -188,7 +188,7 @@ describe('дамп', () => {
   it('v14 несёт audit_log.contact_id, импорт своего экспорта его сохраняет', async () => {
     const c = await contact()
     const dump = (await crm('GET', '/api/crm/export')).json()
-    expect(dump.version).toBe(16)
+    expect(dump.version).toBe(17)
     expect(dump.audit_log.find((r) => r.entity === 'contacts').contact_id).toBe(c.id)
     expect((await crm('POST', '/api/crm/import', dump)).statusCode).toBe(200)
     expect(await one("SELECT contact_id FROM audit_log WHERE entity = 'contacts' AND action = 'create'")).toEqual({ contact_id: c.id })

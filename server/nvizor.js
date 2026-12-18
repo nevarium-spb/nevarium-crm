@@ -201,10 +201,12 @@ export function registerNvizorAdminRoutes(app, { db, withMutation, audit, now = 
       // Уничтожение имени, телефона, координат — с актом, в той же транзакции (задание сайта 2026-12-15, ADR-037).
       const ts = now()
       const actId = await destroyFreeRecord(tx, { row, reason: 'free_staff', req, ts, actDate: mskToday ? mskToday() : ts.slice(0, 10) })
-      // Имя/телефон в журнал не пишем — только id записи приложения.
-      const text = `record ${row.record_id}; акт № ${actId}`
-      const entry = await audit(req, 'delete', 'nvizor_free_reports', id, text, tx)
-      await appendActLog(tx, actId, actLogEntry(req, 'удаление записи NVizor Free', text, entry?.at || ts), ts)
+      // В журнале — только номер акта (ADR-038, задание сайта 2026-12-16): по номеру записи CRM и номеру записи приложения
+      // («record …») человека можно найти в копиях NVizor у оператора, а журнал хранится без срока. Оба номера остаются только
+      // в выгрузке внутри акта — 3 года, вместе с актом. Старые записи журнала чистит scrubNvizorFreeAudit (server/db.js).
+      const entry = await audit(req, 'delete', 'nvizor_free_reports', null, `удаление записи NVizor Free; акт № ${actId}`, tx)
+      const full = `запись CRM № ${row.id}, запись приложения record ${row.record_id}; акт № ${actId}`
+      await appendActLog(tx, actId, actLogEntry(req, 'удаление записи NVizor Free', full, entry?.at || ts), ts)
       return row
     })
     if (!removed) return reply.code(404).send({ error: 'not_found' })

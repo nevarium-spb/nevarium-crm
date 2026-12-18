@@ -107,6 +107,11 @@ export function EntityModal({ entity, initial = {}, onSaved, onClose }) {
                 onChange={(e) => { dirty.current = true; setValues((v) => ({ ...v, email_opt_out: e.target.checked ? 1 : 0 })) }} />
               Не писать клиенту на почту (он ответил на письмо, что не хочет их получать)
             </label>
+            <label className="tariff-check">
+              <input type="checkbox" checked={Boolean(Number(values.no_contact))}
+                onChange={(e) => { dirty.current = true; setValues((v) => ({ ...v, no_contact: e.target.checked ? 1 : 0 })) }} />
+              Клиент просил не связываться (напоминаний уточнить, актуальна ли задача, не будет; напоминание о дате окончания тарифа остаётся)
+            </label>
             <label>Заметка<textarea value={values.note ?? ''} onChange={set('note')} maxLength={2000} /></label>
           </>
         )}

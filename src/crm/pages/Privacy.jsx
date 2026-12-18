@@ -9,6 +9,22 @@ import { ruDate } from './ActPage.jsx'
 const DONE_OUTCOMES = ['provided', 'corrected', 'stopped', 'no_data', 'duplicate', 'other']
 const REJECT_OUTCOMES = ['not_verified', 'legal_hold', 'no_data', 'duplicate', 'other']
 
+// Записи NVizor Free без карточки (ADR-038): отказы сервера по-человечески; подтверждать без карточки — только звонком или сообщением.
+const FREE_ERRORS = {
+  bad_phone: 'Не похоже на номер телефона — нужны 10 цифр после +7',
+  no_free_records: 'Записей NVizor Free с этим номером нет',
+  free_has_card: 'С этим номером есть карточка клиента — выберите её: записи NVizor удаляются вместе с ней',
+  free_wrong_project: 'Записи NVizor Free бывают только у запросов проекта «Невариум Визор»',
+  contact_and_free: 'Запрос уже привязан к карточке — записи NVizor удалятся вместе с ней',
+}
+const FREE_VERIFY = ['call', 'message']
+// «8 (921) 000-00-01» в тексте заявителя → поле ввода; ключ записей — последние 10 цифр.
+const phoneFromRequester = (s) => {
+  const d = String(s || '').replace(/\D/g, '')
+  return d.length >= 10 && !String(s).includes('@') ? `+7${d.slice(-10)}` : ''
+}
+const fmtFreePhone = (k) => (k ? `+7 ${k.slice(0, 3)} ${k.slice(3, 6)}-${k.slice(6, 8)}-${k.slice(8)}` : '')
+
 // Раздел исполняет обещание политики ПДн: запрос субъекта → срок 10 рабочих дней →
 // удаление данных клиента (ADR-035; раньше — обезличивание). Срок жёсткий и юридический, поэтому просроченные показываем первыми
 // и красным: пропущенный срок — это повод для жалобы в Роскомнадзор.
@@ -58,16 +74,18 @@ export default function Privacy({ user }) {
   const overdue = open.filter((r) => today && r.due_date < today).length
 
   const resolve = async (row, { erase, outcome }) => {
-    if (erase && !window.confirm(
-      `Удалить все данные клиента «${row.contact_name}» и закрыть запрос?\n\nБудут удалены карточка, сделки, действия и переписка, задачи, согласия, фото и файлы, тарифы и ссылки в кабинет. В итогах главной останется только число сделок (проект, квартал, стадия). Составится акт об уничтожении — его нужно подписать. Отменить это будет нельзя.`
+    if (erase && !window.confirm(row.contact_id
+      ? `Удалить все данные клиента «${row.contact_name}» и закрыть запрос?\n\nБудут удалены карточка, сделки, действия и переписка, задачи, согласия, фото и файлы, тарифы и ссылки в кабинет. В итогах главной останется только число сделок (проект, квартал, стадия). Составится акт об уничтожении — его нужно подписать. Отменить это будет нельзя.`
+      : `Удалить все записи NVizor Free с номером ${fmtFreePhone(row.free_phone)} (${row.free_count ?? 0}) и закрыть запрос?\n\nЗаписи исчезнут и из CRM, и из поиска приложения NVizor. Составится акт об уничтожении по этому запросу — его нужно подписать. Отменить это будет нельзя.`
     )) return false
     try {
       const res = await api(`/crm/pd-requests/${row.id}`, { method: 'PATCH', body: erase ? { status: 'done', erase } : { status: 'done', outcome } })
-      toast(res.erased ? `Данные клиента удалены, запрос закрыт${res.actId ? `. Акт № ${res.actId} — подпишите его ниже` : ''}` : 'Запрос закрыт')
+      toast(res.erased ? `${row.contact_id ? 'Данные клиента удалены' : 'Записи NVizor Free удалены'}, запрос закрыт${res.actId ? `. Акт № ${res.actId} — подпишите его ниже` : ''}` : 'Запрос закрыт')
       load()
       return true
     } catch (err) {
       if (err.data?.error === 'no_contact') toast('Сначала укажите, кто из контактов это', 'error')
+      else if (FREE_ERRORS[err.data?.error]) toast(FREE_ERRORS[err.data.error], 'error')
       else if (err.data?.error === 'kind_not_erasable') toast('Для такого вида запроса удаление не нужно', 'error')
       else if (err.data?.error === 'not_verified') toast('Сначала подтвердите личность отправителя', 'error')
       // Контакт перенесли в другой проект после того, как запрос к нему привязали:
@@ -86,7 +104,8 @@ export default function Privacy({ user }) {
   const verify = async (row) => {
     const method = verifyDraft[row.id]
     if (!method) return toast('Выберите, как подтвердили личность', 'error')
-    if (!window.confirm(`Подтвердите: вы связались с человеком по контакту ИЗ КАРТОЧКИ в CRM (не по тому, что указан в форме) — способ: «${verifyMethods[method]}» — и убедились, что запрос от него?`)) return
+    const where = row.contact_id ? 'по контакту ИЗ КАРТОЧКИ в CRM' : `по номеру из записей NVizor Free (${fmtFreePhone(row.free_phone)})`
+    if (!window.confirm(`Подтвердите: вы связались с человеком ${where} (не по тому, что указан в форме) — способ: «${verifyMethods[method]}» — и убедились, что запрос от него?`)) return
     try {
       await api(`/crm/pd-requests/${row.id}`, { method: 'PATCH', body: { status: 'new', verify_method: method } })
       toast('Личность подтверждена, запрос можно исполнять')
@@ -119,7 +138,23 @@ export default function Privacy({ user }) {
     try {
       await api(`/crm/pd-requests/${row.id}`, { method: 'PATCH', body: { contact_id: contactId || null } })
       load()
-    } catch (err) { apiErrorToast(err) }
+    } catch (err) {
+      if (FREE_ERRORS[err.data?.error]) toast(FREE_ERRORS[err.data.error], 'error')
+      else apiErrorToast(err)
+    }
+  }
+
+  // Карточки нет, а есть записи NVizor Free (ADR-038): привязать их к запросу по телефону. Номер — тот, что назвал заявитель.
+  const [freeDraft, setFreeDraft] = useState({})
+  const linkFree = async (row, phone) => {
+    try {
+      await api(`/crm/pd-requests/${row.id}`, { method: 'PATCH', body: { free_phone: phone || null } })
+      if (phone) toast('Записи NVizor Free привязаны. Подтвердите личность звонком или сообщением на этот номер')
+      load()
+    } catch (err) {
+      if (FREE_ERRORS[err.data?.error]) toast(FREE_ERRORS[err.data.error], 'error')
+      else apiErrorToast(err)
+    }
   }
 
   return (
@@ -145,7 +180,7 @@ export default function Privacy({ user }) {
         {open.map((row) => {
           const late = today && row.due_date < today
           return (
-            <div className="row-line" key={row.id} style={late ? { borderLeft: '3px solid var(--danger, #e5484d)', paddingLeft: 10 } : undefined}>
+            <div className="row-line pd-row" key={row.id} style={late ? { borderLeft: '3px solid var(--danger, #e5484d)', paddingLeft: 10 } : undefined}>
               <div style={{ minWidth: 0 }}>
                 <div className="row-name">
                   {kinds[row.kind] ?? row.kind}
@@ -158,6 +193,8 @@ export default function Privacy({ user }) {
                   {row.requester || '—'}
                   {row.contact_id ? (
                     <> · <Link to={`/crm/contacts/${row.contact_id}`}>{row.contact_name}</Link></>
+                  ) : row.free_phone ? (
+                    <> · записи NVizor Free: <b>{row.free_count ?? 0}</b> ({fmtFreePhone(row.free_phone)}, карточки нет)</>
                   ) : (
                     <> · <b>клиент не сопоставлен</b></>
                   )}
@@ -166,10 +203,12 @@ export default function Privacy({ user }) {
                 </div>
                 {row.note ? <div className="row-meta" style={{ whiteSpace: 'pre-wrap' }}>{row.note}</div> : null}
                 {verifiedLine(row) ? <div className="row-meta">{verifiedLine(row)}</div> : null}
-                {!row.contact_id && (
+                {!row.contact_id && !row.free_phone && (
                   <select
+                    className="crm-select pd-pick"
                     style={{ marginTop: 6, maxWidth: 260 }}
                     defaultValue=""
+                    aria-label="Кто из контактов это"
                     onChange={(e) => linkContact(row, e.target.value)}
                   >
                     <option value="">— выбрать контакт —</option>
@@ -178,34 +217,55 @@ export default function Privacy({ user }) {
                     ))}
                   </select>
                 )}
+                {!row.contact_id && !row.free_phone && row.project_slug === 'nevarium-vizor' && (
+                  <div className="pd-free-link">
+                    <span className="row-meta">Карточки нет — только записи NVizor Free?</span>
+                    <input
+                      inputMode="tel"
+                      placeholder="Телефон из записи NVizor"
+                      aria-label="Телефон из записи NVizor Free"
+                      value={freeDraft[row.id] ?? phoneFromRequester(row.requester)}
+                      onChange={(e) => setFreeDraft((d) => ({ ...d, [row.id]: e.target.value }))}
+                    />
+                    <button className="btn" onClick={() => linkFree(row, freeDraft[row.id] ?? phoneFromRequester(row.requester))}>
+                      Найти записи
+                    </button>
+                  </div>
+                )}
+                {!row.contact_id && row.free_phone && (
+                  <button className="btn pd-free-unlink" onClick={() => linkFree(row, null)}>Отвязать записи NVizor</button>
+                )}
               </div>
-              <span style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span className="pd-actions" style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span className={`task-due${late ? ' over' : ''}`}>
                   {late ? `просрочено · ${fmtDate(row.due_date)}` : `до ${fmtDate(row.due_date)}`}
                 </span>
                 {row.status === 'pending_unverified' ? (
-                  row.contact_id ? (
+                  row.contact_id || row.free_phone ? (
                     <>
                       <select
+                        className="crm-select pd-pick"
                         style={{ minHeight: 32, fontSize: 12, maxWidth: 200 }}
                         value={verifyDraft[row.id] ?? ''}
                         onChange={(e) => setVerifyDraft((d) => ({ ...d, [row.id]: e.target.value }))}
                         aria-label="Как подтвердили личность"
                       >
                         <option value="">как подтвердили…</option>
-                        {Object.entries(verifyMethods).map(([k, label]) => (
-                          <option key={k} value={k}>{label} (по контакту из карточки)</option>
-                        ))}
+                        {Object.entries(verifyMethods)
+                          .filter(([k]) => row.contact_id || FREE_VERIFY.includes(k))
+                          .map(([k, label]) => (
+                            <option key={k} value={k}>{label} ({row.contact_id ? 'по контакту из карточки' : 'по номеру записей NVizor'})</option>
+                          ))}
                       </select>
                       <button className="btn" style={{ minHeight: 32, fontSize: 12 }} disabled={!verifyDraft[row.id]} onClick={() => verify(row)}>
                         Подтвердить личность
                       </button>
                     </>
                   ) : (
-                    <span className="row-meta">сначала сопоставьте контакт</span>
+                    <span className="row-meta">сначала сопоставьте контакт{row.project_slug === 'nevarium-vizor' ? ' или записи NVizor Free' : ''}</span>
                   )
                 ) : (
-                  isAdmin && ['delete', 'stop'].includes(row.kind) && row.contact_id && (
+                  isAdmin && ['delete', 'stop'].includes(row.kind) && (row.contact_id || row.free_phone) && (
                     <button className="btn danger" style={{ minHeight: 32, fontSize: 12 }} onClick={() => resolve(row, { erase: true })}>
                       Удалить данные и закрыть
                     </button>

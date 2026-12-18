@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { repo } from '../api.js'
+import { WINBACK_CHANNEL_HINT } from '../winback.js'
 import { EntityModal } from '../forms.jsx'
 import { apiErrorToast, fmtDate, mskTodayStr, onRefresh, toast } from '../ui.jsx'
 
@@ -33,10 +34,10 @@ export default function Tasks() {
   }
 
   const decline = async (t) => {
-    if (!window.confirm('Клиент сказал, что задача не актуальна, или просил не связываться? Эта задача закроется, остальные напоминания серии будут сняты.')) return
+    if (!window.confirm('Клиент сказал, что задача не актуальна, или просил не связываться?\n\nЭта задача закроется, остальные напоминания по всем сделкам клиента будут сняты, в карточке появится отметка «просил не связываться» — новых напоминаний не будет, пока клиент сам не оставит заявку или сотрудник не снимет отметку по его просьбе.')) return
     try {
       const res = await repo.winbackDecline(t.id)
-      toast(res?.removed ? `Серия остановлена — снято напоминаний: ${res.removed}` : 'Серия остановлена')
+      toast(res?.removed ? `Серия остановлена, отметка «не связываться» поставлена — снято напоминаний: ${res.removed}` : 'Серия остановлена, отметка «не связываться» поставлена')
       load()
     } catch (err) { apiErrorToast(err) }
   }
@@ -74,6 +75,7 @@ export default function Tasks() {
             <span className="task-title" onDoubleClick={() => setModal(t)}>
               {t.title}
               {t.contact_id && contactName(t.contact_id) ? <span className="row-meta"> — <Link to={`/crm/contacts/${t.contact_id}`}>{contactName(t.contact_id)}</Link></span> : null}
+              {t.winback_sequence_id ? <span className="task-hint">{WINBACK_CHANNEL_HINT}</span> : null}
             </span>
             <span className={`task-due${t.due_date && t.due_date < today ? ' over' : ''}`}>
               {t.due_date ? (t.due_date < today ? `просрочено · ${fmtDate(t.due_date)}` : t.due_date === today ? 'сегодня' : fmtDate(t.due_date)) : 'без срока'}

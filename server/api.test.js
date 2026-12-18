@@ -6,7 +6,7 @@ import { buildApp, mskToday } from './app.js'
 import { hashPassword, resetThrottle, verifyPassword, volatileSize, reserveVerify, serializeVerify, verifyOrFake, admitLoginRequest, releaseLoginRequest, inFlightLoginCount, MAX_BUCKETS, MAX_QUEUED_PER_KEY, MAX_QUEUED_PER_SOURCE, MAX_INFLIGHT_LOGIN_REQUESTS, THROTTLE_IP_FREE_ATTEMPTS } from './auth.js'
 import { bootstrapAdmin } from './bootstrap.js'
 import { validSeedInput } from './seed-admin.js'
-import { DUMP_VERSION, LOCK_WAIT_MS, WINBACK_OLD_TITLES, WINBACK_STEPS, addWorkdays, now, renameWinbackTasks } from './db.js'
+import { DUMP_VERSION, LOCK_WAIT_MS, WINBACK_OLD_TITLES, WINBACK_STEPS, addWorkdays, now, renameWinbackTasks, stopWinbackWithoutConsent } from './db.js'
 import { lockTablesForRestore } from './db-adapter.js'
 import { leadMessage, startOutboxWorker } from './telegram.js'
 
@@ -66,6 +66,10 @@ async function dropPool(pool) {
 }
 
 let app, cookie, pool
+// Серия «вернуть клиента» запускается только при записанном согласии с заявки (ADR-038) — тестам, где карточка заведена
+// руками или заявкой без слепка согласия.
+const grantConsent = (contactId) => app.db.prepare("INSERT INTO consents (contact_id, project_id, version, text, accepted_at, created_at) VALUES (?, 1, 'v', 'ТЕСТ', ?, ?)")
+  .run(contactId, now(), now())
 /** Карточка, обезличенная до ADR-035: теперь такие живут только до ночной уборки или приходят из старого дампа. */
 const legacyAnonymize = (id) => app.db.prepare("UPDATE contacts SET name = ?, company = '', phone = '', email = '', messenger = '', note = '', anonymized_at = ? WHERE id = ?")
   .run(`Удалённый контакт #${id}`, new Date().toISOString(), id)
@@ -1012,6 +1016,7 @@ describe('приём лидов', () => {
 
     it('вернувшийся клиент снимает напоминания воронки возврата', async () => {
       await lead({ name: 'Марина', contact: 'm@x.ru' })
+      await grantConsent(1)
       await app.inject({ method: 'PATCH', url: '/api/crm/deals/1', payload: { stage: 'Проиграно', reason: 'дорого' }, headers: { cookie } })
       expect((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE done = 0').get()).c).toBe(3)
 
@@ -1486,7 +1491,7 @@ describe('экспорт / импорт / CSV', () => {
     const res = await app.inject({ method: 'POST', url: '/api/crm/import', payload: old, headers: { cookie } })
     expect(res.statusCode, res.body).toBe(200)
     // Дамп вернул карточку с тем же номером и временем создания — CRM удаляет её снова; сделка в сводке — один раз, не дважды.
-    expect(JSON.parse(res.body).replayed).toEqual({ contacts: 1, requests: 0, bindings: 0, free: 0, failed: 0 })
+    expect(JSON.parse(res.body).replayed).toEqual({ contacts: 1, requests: 0, bindings: 0, free: 0, deals: 0, failed: 0 })
     expect((await app.db.prepare('SELECT COUNT(*) c FROM contacts').get()).c).toBe(0)
     expect((await app.db.prepare('SELECT COUNT(*) c FROM deals').get()).c).toBe(0)
     expect(await app.db.prepare('SELECT stage, deals FROM deal_totals').all()).toEqual([{ stage: 'Новый', deals: 1 }])
@@ -1598,6 +1603,7 @@ describe('экспорт / импорт / CSV', () => {
 
   it('раунд-трип переживает обезличенный (до ADR-035) контакт и задачу из воронки возврата', async () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Марина', contact: 'm@x.ru' } })
+    await grantConsent(1)
     await app.inject({ method: 'PATCH', url: '/api/crm/deals/1', payload: { stage: 'Проиграно', reason: 'дорого' }, headers: { cookie } })
     await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Пётр' }, headers: { cookie } })
     await legacyAnonymize(2)
@@ -1859,6 +1865,7 @@ describe('воронка возврата после отказа', () => {
   async function makeDeal() {
     await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Отказавшийся' }, headers: { cookie } })
     const res = await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: 1, title: 'Пилот' }, headers: { cookie } })
+    await grantConsent(1)
     return JSON.parse(res.body).item.id
   }
   const toStage = (id, stage, extra = {}) =>
@@ -1877,14 +1884,20 @@ describe('воронка возврата после отказа', () => {
     const id = await makeDeal()
     const res = await toStage(id, 'Проиграно', { lostReason: 'передумал', noContact: true })
     expect(res.statusCode).toBe(200)
-    expect(JSON.parse(res.body).winback).toEqual({ skipped: true })
+    expect(JSON.parse(res.body).winback).toEqual({ skipped: true, reason: 'no_contact' })
     expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM winback_sequences').get()).c)).toBe(0)
     expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE winback_sequence_id IS NOT NULL').get()).c)).toBe(0)
     const log = await app.db.prepare("SELECT contact_id FROM audit_log WHERE action = 'winback_skip'").get()
     expect(log.contact_id).toBe(1)
-    // noContact — только строго true: строка «true» серию не отменяет.
-    const id2 = (JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: 1, title: 'Второй' }, headers: { cookie } })).body)).item.id
+    // Отметка легла на карточку (ADR-038) — с записью журнала о самой отметке.
+    expect(Number((await app.db.prepare('SELECT no_contact FROM contacts WHERE id = 1').get()).no_contact)).toBe(1)
+    expect((await app.db.prepare("SELECT contact_id FROM audit_log WHERE action = 'no_contact_set'").get()).contact_id).toBe(1)
+    // noContact — только строго true: строка «true» серию не отменяет (другой клиент — у первого уже стоит отметка).
+    await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Второй клиент' }, headers: { cookie } })
+    await grantConsent(2)
+    const id2 = (JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: 2, title: 'Второй' }, headers: { cookie } })).body)).item.id
     expect(JSON.parse((await toStage(id2, 'Проиграно', { noContact: 'true' })).body).winback).toMatchObject({ started: true })
+    expect(Number((await app.db.prepare('SELECT no_contact FROM contacts WHERE id = 2').get()).no_contact)).toBe(0)
   })
 
   it('«Не актуально» в задаче серии: задача закрыта, остальные сняты, серия остановлена; повтор — 409, обычная задача — 400', async () => {
@@ -1898,11 +1911,121 @@ describe('воронка возврата после отказа', () => {
     expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE winback_sequence_id IS NOT NULL').get()).c)).toBe(1)
     expect((await app.db.prepare('SELECT status FROM winback_sequences').get()).status).toBe('declined')
     expect((await app.db.prepare("SELECT contact_id FROM audit_log WHERE action = 'winback_decline'").get()).contact_id).toBe(1)
+    // Кнопка ставит отметку «просил не связываться» на карточку (ADR-038).
+    expect(Number((await app.db.prepare('SELECT no_contact FROM contacts WHERE id = 1').get()).no_contact)).toBe(1)
     expect((await app.inject({ method: 'POST', url: `/api/crm/tasks/${first.id}/winback-decline`, headers: { cookie } })).statusCode).toBe(409)
     const plain = JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/tasks', payload: { title: 'Обычная', contact_id: 1 }, headers: { cookie } })).body).item.id
     expect((await app.inject({ method: 'POST', url: `/api/crm/tasks/${plain}/winback-decline`, headers: { cookie } })).statusCode).toBe(400)
     expect((await app.inject({ method: 'POST', url: '/api/crm/tasks/99999/winback-decline', headers: { cookie } })).statusCode).toBe(404)
     expect((await app.inject({ method: 'POST', url: `/api/crm/tasks/${first.id}/winback-decline` })).statusCode).toBe(401)
+  })
+
+  // «Просил не связываться» на карточке и серия только при записанном согласии (ADR-038, задание сайта 2026-12-16).
+  describe('отметка «просил не связываться» и согласие (ADR-038)', () => {
+    const flag = async (cid) => Number((await app.db.prepare('SELECT no_contact FROM contacts WHERE id = ?').get(cid)).no_contact)
+    const newDeal = async (cid, title) => JSON.parse((await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: cid, title }, headers: { cookie } })).body).item.id
+    const check = async (dealId) => JSON.parse((await app.inject({ method: 'GET', url: `/api/crm/deals/${dealId}/winback-check`, headers: { cookie } })).body)
+
+    it('без записанного согласия серия не запускается; диалог узнаёт об этом заранее', async () => {
+      await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'ТЕСТ Звонил сам' }, headers: { cookie } })
+      const id = await newDeal(1, 'Пилот')
+      expect(await check(id)).toEqual({ allowed: false, reason: 'no_consent', text: 'согласия на обработку нет — уточнять нельзя' })
+      // Согласие на привязку Яндекс ID / VK ID — не согласие с заявки, его мало.
+      await app.db.prepare("INSERT INTO consents (contact_id, project_id, version, text, accepted_at, created_at, provider) VALUES (1, 1, 'v', 'ТЕСТ', ?, ?, 'yandex')").run(now(), now())
+      // И слепок без момента согласия (accepted_at пуст) — тоже.
+      await app.db.prepare("INSERT INTO consents (contact_id, project_id, version, text, created_at) VALUES (1, 1, 'v', 'ТЕСТ', ?)").run(now())
+      const res = JSON.parse((await toStage(id, 'Проиграно', { lostReason: 'дорого' })).body)
+      expect(res.winback).toEqual({ skipped: true, reason: 'no_consent' })
+      expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM winback_sequences').get()).c)).toBe(0)
+      expect((await app.db.prepare("SELECT detail, contact_id FROM audit_log WHERE action = 'winback_skip'").get()))
+        .toEqual({ detail: 'серия «вернуть клиента» не запущена: согласия на обработку нет — уточнять нельзя', contact_id: 1 })
+      // Заявка с формы со слепком согласия — серия по следующей сделке клиента запускается.
+      await grantConsent(1)
+      const id2 = await newDeal(1, 'Второй')
+      expect(await check(id2)).toEqual({ allowed: true, reason: null, text: '' })
+      expect(JSON.parse((await toStage(id2, 'Проиграно')).body).winback).toMatchObject({ started: true })
+      expect((await app.inject({ method: 'GET', url: '/api/crm/deals/999/winback-check', headers: { cookie } })).statusCode).toBe(404)
+      expect((await app.inject({ method: 'GET', url: `/api/crm/deals/${id}/winback-check` })).statusCode).toBe(401)
+    })
+
+    it('отметка из задачи серии: серия не запустится ни по этой, ни по другой сделке клиента; другие серии клиента сняты', async () => {
+      const a = await makeDeal()
+      const b = await newDeal(1, 'Второй объект')
+      await toStage(a, 'Проиграно')
+      await toStage(b, 'Проиграно')
+      expect(Number((await app.db.prepare("SELECT COUNT(*) c FROM winback_sequences WHERE status = 'active'").get()).c)).toBe(2)
+      const first = await app.db.prepare('SELECT id FROM tasks WHERE deal_id = ? AND winback_sequence_id IS NOT NULL ORDER BY due_date').get(a)
+      const res = JSON.parse((await app.inject({ method: 'POST', url: `/api/crm/tasks/${first.id}/winback-decline`, headers: { cookie } })).body)
+      // Сняты: две остальные задачи этой серии и три задачи другой серии клиента.
+      expect(res).toEqual({ ok: true, removed: 5 })
+      expect(await flag(1)).toBe(1)
+      expect((await app.db.prepare('SELECT status FROM winback_sequences ORDER BY id').all()).map((r) => r.status)).toEqual(['declined', 'declined'])
+      expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE done = 0').get()).c)).toBe(0)
+      // Сделку вернули в работу и снова проиграли, третья сделка проиграна — серии нет.
+      await toStage(a, 'Переговоры')
+      expect(JSON.parse((await toStage(a, 'Проиграно')).body).winback).toEqual({ skipped: true, reason: 'no_contact' })
+      const c = await newDeal(1, 'Третий объект')
+      expect(await check(c)).toMatchObject({ allowed: false, reason: 'no_contact', text: 'клиент просил не связываться' })
+      expect(JSON.parse((await toStage(c, 'Проиграно')).body).winback).toEqual({ skipped: true, reason: 'no_contact' })
+      expect(Number((await app.db.prepare("SELECT COUNT(*) c FROM winback_sequences WHERE status = 'active'").get()).c)).toBe(0)
+      const log = await app.db.prepare("SELECT detail, contact_id FROM audit_log WHERE action = 'no_contact_set'").all()
+      expect(log).toEqual([{ detail: expect.stringMatching(/^отметка «просил не связываться»: кнопка «Не актуально/), contact_id: 1 }])
+    })
+
+    it('сотрудник ставит и снимает отметку в карточке — с записью в журнале; повтор того же значения журнал не пишет', async () => {
+      const a = await makeDeal()
+      await toStage(a, 'Проиграно')
+      const patch = (no_contact) => app.inject({ method: 'PATCH', url: '/api/crm/contacts/1', payload: { no_contact }, headers: { cookie } })
+      expect((await patch(true)).statusCode).toBe(200)
+      expect(await flag(1)).toBe(1)
+      expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE done = 0').get()).c)).toBe(0)
+      await patch(1)
+      await patch(0)
+      expect(await flag(1)).toBe(0)
+      const log = await app.db.prepare("SELECT action, detail, contact_id FROM audit_log WHERE action LIKE 'no_contact%' ORDER BY id").all()
+      expect(log).toEqual([
+        { action: 'no_contact_set', detail: 'отметка «просил не связываться» поставлена сотрудником; снято задач серии: 3', contact_id: 1 },
+        { action: 'no_contact_cleared', detail: 'отметка «просил не связываться» снята сотрудником по просьбе клиента', contact_id: 1 },
+      ])
+    })
+
+    it('клиент сам оставил новую заявку — отметка снимается, в журнале — почему', async () => {
+      await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'ТЕСТ Марина', contact: 'm@x.ru', consent: { version: 'v1', text: 'ТЕСТ', accepted_at: '2026-12-01T00:00:00Z' } } })
+      await app.inject({ method: 'PATCH', url: '/api/crm/contacts/1', payload: { no_contact: 1 }, headers: { cookie } })
+      expect(await flag(1)).toBe(1)
+      await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'ТЕСТ Марина', contact: 'm@x.ru', task: 'снова нужно' } })
+      expect(await flag(1)).toBe(0)
+      expect((await app.db.prepare("SELECT user_email, detail, contact_id FROM audit_log WHERE action = 'no_contact_cleared'").get()))
+        .toEqual({ user_email: 'system', detail: 'отметка «просил не связываться» снята: клиент сам оставил новую заявку', contact_id: 1 })
+    })
+
+    it('слияние дублей: отметка переходит на оставшуюся карточку, серии клиента снимаются', async () => {
+      const a = await makeDeal()
+      await toStage(a, 'Проиграно')
+      await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'ТЕСТ Дубль' }, headers: { cookie } })
+      await app.db.prepare('UPDATE contacts SET no_contact = 1 WHERE id = 2').run()
+      const res = await app.inject({ method: 'POST', url: '/api/crm/contacts/1/merge', payload: { from_id: 2 }, headers: { cookie } })
+      expect(res.statusCode, res.body).toBe(200)
+      expect(await flag(1)).toBe(1)
+      expect((await app.db.prepare('SELECT status FROM winback_sequences').get()).status).toBe('declined')
+      expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE done = 0').get()).c)).toBe(0)
+    })
+
+    it('при старте: серии без согласия и при отметке останавливаются; с согласием — живут', async () => {
+      const a = await makeDeal()
+      await toStage(a, 'Проиграно')
+      await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'ТЕСТ Второй' }, headers: { cookie } })
+      const b = await newDeal(2, 'Без согласия')
+      // Серия заведена до правила: напрямую, как в старой базе.
+      await app.db.prepare("INSERT INTO winback_sequences (deal_id, contact_id, status, started_at) VALUES (?, 2, 'active', ?)").run(b, now())
+      await app.db.prepare('INSERT INTO tasks (title, contact_id, deal_id, winback_sequence_id, created_at, updated_at) VALUES (?, 2, ?, 2, ?, ?)').run('ТЕСТ шаг', b, now(), now())
+      expect(await stopWinbackWithoutConsent(app.db)).toBe(1)
+      expect((await app.db.prepare('SELECT status FROM winback_sequences ORDER BY id').all()).map((r) => r.status)).toEqual(['active', 'cancelled'])
+      expect(Number((await app.db.prepare('SELECT COUNT(*) c FROM tasks WHERE contact_id = 2').get()).c)).toBe(0)
+      await app.db.prepare('UPDATE contacts SET no_contact = 1 WHERE id = 1').run()
+      expect(await stopWinbackWithoutConsent(app.db)).toBe(1)
+      expect(await stopWinbackWithoutConsent(app.db)).toBe(0)
+    })
   })
 
   it('старые тексты открытых задач серии переименовываются при старте; закрытые и обычные задачи — нет', async () => {
@@ -2292,6 +2415,7 @@ describe('права субъекта ПДн (152-ФЗ)', () => {
 
   it('удаление по требованию снимает воронку возврата вместе с её задачами', async () => {
     await app.inject({ method: 'POST', url: '/api/leads', payload: { name: 'Пётр', contact: 'p@x.ru' } })
+    await grantConsent(1)
     await app.inject({ method: 'PATCH', url: '/api/crm/deals/1', payload: { stage: 'Проиграно', reason: 'дорого' }, headers: { cookie } })
     expect((await app.db.prepare("SELECT COUNT(*) c FROM winback_sequences WHERE status = 'active'").get()).c).toBe(1)
     expect((await erase(1)).statusCode).toBe(200)
@@ -3338,6 +3462,7 @@ describe('восстановление и стадии сделки — запи
     // работа идёт тем же соединением до COMMIT.
     await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Иванов' }, headers: { cookie } })
     await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: 1, title: 'Пилот' }, headers: { cookie } })
+    await grantConsent(1)
 
     watch = watchPool(app.db.pool)
     const res = await app.inject({
@@ -3364,6 +3489,7 @@ describe('восстановление и стадии сделки — запи
     // в той же транзакции, иначе разъезжается симметрично.
     await app.inject({ method: 'POST', url: '/api/crm/contacts', payload: { name: 'Иванов' }, headers: { cookie } })
     await app.inject({ method: 'POST', url: '/api/crm/deals', payload: { contact_id: 1, title: 'Пилот' }, headers: { cookie } })
+    await grantConsent(1)
     await app.inject({ method: 'PATCH', url: '/api/crm/deals/1', payload: { stage: 'Проиграно' }, headers: { cookie } })
 
     watch = watchPool(app.db.pool)

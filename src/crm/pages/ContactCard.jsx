@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, repo } from '../api.js'
+import { WINBACK_CHANNEL_HINT } from '../winback.js'
 import { EntityModal } from '../forms.jsx'
 import { apiErrorToast, fmtMoney, onRefresh, relTime, toast } from '../ui.jsx'
 import { TariffBlock } from '../tariffs.jsx'
@@ -46,10 +47,10 @@ export default function ContactCard({ user }) {
   const winbackOpen = tasks.some((t) => !t.done && t.winback_sequence_id)
 
   const declineWinback = async (t) => {
-    if (!window.confirm('Клиент сказал, что задача не актуальна, или просил не связываться? Эта задача закроется, остальные напоминания серии будут сняты.')) return
+    if (!window.confirm('Клиент сказал, что задача не актуальна, или просил не связываться?\n\nЭта задача закроется, остальные напоминания по всем сделкам клиента будут сняты, в карточке появится отметка «просил не связываться» — новых напоминаний не будет, пока клиент сам не оставит заявку или сотрудник не снимет отметку по его просьбе.')) return
     try {
       const res = await repo.winbackDecline(t.id)
-      toast(res?.removed ? `Серия остановлена — снято напоминаний: ${res.removed}` : 'Серия остановлена')
+      toast(res?.removed ? `Серия остановлена, отметка «не связываться» поставлена — снято напоминаний: ${res.removed}` : 'Серия остановлена, отметка «не связываться» поставлена')
       load()
     } catch (err) { apiErrorToast(err) }
   }
@@ -63,7 +64,7 @@ export default function ContactCard({ user }) {
   }
 
   const removeDeal = async (deal) => {
-    if (!window.confirm(`Удалить сделку «${deal.title}»? Действия по контакту сохранятся.`)) return
+    if (!window.confirm(`Удалить сделку «${deal.title}»? Текст заявки, тариф, контакт для счёта и фото удалятся безвозвратно, удаление попадёт в акт об уничтожении. Карточка клиента и действия по ней сохранятся.`)) return
     try {
       await repo.remove('deals', deal.id)
       toast('Сделка удалена')
@@ -131,6 +132,7 @@ export default function ContactCard({ user }) {
             {contact.suspicious ? ' · ⚠ подозрительный' : ''}{contact.archived ? ' · в архиве' : ''}
             {contact.anonymized_at ? ' · 🔒 обезличен ранее — будет удалён ночной уборкой' : ''}
             {Number(contact.email_opt_out) ? ' · ✉ не писать на почту' : ''}
+            {Number(contact.no_contact) ? ' · 🚫 просил не связываться' : ''}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -249,7 +251,10 @@ export default function ContactCard({ user }) {
                   : `Задача: ${e.item.title}${e.item.done ? ' ✓' : ''}`}
                 <span className="act-time">{relTime(e.at)}</span>
                 {e.kind === 'task' && !e.item.done && e.item.winback_sequence_id ? (
-                  <div><button className="btn task-decline" onClick={() => declineWinback(e.item)}>Не актуально / просил не связываться</button></div>
+                  <div>
+                    <span className="task-hint">{WINBACK_CHANNEL_HINT}</span>
+                    <button className="btn task-decline" onClick={() => declineWinback(e.item)}>Не актуально / просил не связываться</button>
+                  </div>
                 ) : null}
               </div>
             </div>

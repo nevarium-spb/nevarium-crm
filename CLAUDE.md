@@ -16,10 +16,10 @@
   «заменено», план в `nevarium-lab#3`), фронт: React + react-router + Vite (`src/crm/`).
 - `node server/dev.js` — бэкенд :3001 (требует `DATABASE_URL` в окружении — SQLite-файла по
   умолчанию больше нет). `npm run dev` — фронт :5173 (прокси `/api`→:3001).
-- `npm test` — 571 тест на `pg-mem` (`server/acts.test.js`, `server/audit.test.js`, `server/tectum.test.js`, `server/intake.test.js`, `server/api.test.js`, `server/nvizor.test.js`, `server/merge.test.js`, `server/uploads.test.js`,
+- `npm test` — 598 тестов на `pg-mem` (`server/acts.test.js`, `server/audit.test.js`, `server/tectum.test.js`, `server/intake.test.js`, `server/api.test.js`, `server/nvizor.test.js`, `server/merge.test.js`, `server/uploads.test.js`,
   `server/entitlements.test.js`, `server/account.test.js`, `server/lead-fields.test.js`, `server/photos.test.js`,
-  `server/launch-dump.test.js`, `server/analytics.test.js`, `server/client-auth.test.js`, `server/client-auth-vk.test.js`, `src/crm/neva/parser.test.js`): 577 зелёных + 7
-  намеренно пропущенных (все в `api.test.js`; всего 584, сверено 2026-12-15 после ADR-037). Пропущенные проверяют то,
+  `server/launch-dump.test.js`, `server/analytics.test.js`, `server/client-auth.test.js`, `server/client-auth-vk.test.js`, `src/crm/neva/parser.test.js`): 591 зелёный + 7
+  намеренно пропущенных (все в `api.test.js`; всего 598, сверено 2026-12-18 после ADR-038). Пропущенные проверяют то,
   чего `pg-mem` не эмулирует: реальный откат транзакции, принадлежность запроса
   соединению (его connect() отдаёт сам пул), SQLSTATE у ошибок и ожидание блокировок.
 - **`TEST_DATABASE_URL` — прогон того же набора на настоящем Postgres**, где эти семь
@@ -193,6 +193,13 @@
   `created_at` — дата из будущего срок не продлевает), `expireFreeRecords` в ночной уборке; совпавшие по телефону с карточкой живут и удаляются с ней. В акте — ФИО и
   должность исполнителей (`users.full_name`/`position`, у автоматики — `act.auto_*`, иначе подписант) и `act.processor` (лицо по поручению); без них — `signer_required` /
   `performer_required`. Серия «вернуть клиента» — только уточнение (`WINBACK_STEPS`); остановка — `noContact` в «Проиграно» и `POST /api/crm/tasks/:id/winback-decline`.
+- **«Не связываться», согласие, акт сделки, запрос по записям NVizor** (ADR-038, задание сайта 2026-12-16). Серию «вернуть клиента» заводит только тот путь, что
+  спрашивает `winbackBlock` (`'no_contact'` — отметка `contacts.no_contact`; `'no_consent'` — нет `consents` с `accepted_at` и пустым `provider`); то же правило при
+  старте — `stopWinbackWithoutConsent`. Отметку ставят `noContact`/`winback-decline`/форма карточки (`setNoContact` останавливает ВСЕ серии клиента), снимают новая заявка
+  клиента (НЕ `suspicious` — иначе чужую просьбу снял бы любой, кто знает телефон) и сотрудник — каждая смена в журнал с номером карточки. **Напоминание о дате окончания тарифа отметка НЕ отменяет** (решение владельца 2026-12-18); текст —
+  только `tariffReminderTitle`, без «продлить» (ч. 1 ст. 15 152-ФЗ). `DELETE` сделки сотрудником — с актом `deal_staff` (демо — без), чистка — `purgeDealRows` (общая с
+  повтором после восстановления; новая таблица со ссылкой на сделку → допиши туда). Запрос ПДн без карточки по записям NVizor — `pd_requests.free_phone`, личность — только
+  `call`/`message`, удаление — один акт запроса через `destroyFreeRecord`. В журнале об удалении записи NVizor — только «акт № N» (`scrubNvizorFreeAudit` при старте).
 - **Журнал действий** — `audit()` пишет и в лог процесса, и в таблицу `audit_log`
   (логи контейнера теряются при передеплое). Читается на `/crm/privacy`, только admin.
 - **Экспорт/импорт JSON — это путь восстановления, а не удобство** (ADR-013): на

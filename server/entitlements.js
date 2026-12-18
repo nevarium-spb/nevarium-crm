@@ -18,6 +18,7 @@ import { nvizorPhoneKey } from './nvizor.js'
 import { appendActLog, destroyBindings } from './acts.js'
 import { PLANS, PACKAGE_PLANS, PERIOD_PLANS, STAGES, LIMITS, EXTRAS, rub } from './shared/plans.js'
 import { DEFAULTS, REMINDER_PLANS, loadSettings } from './settings.js'
+import { tariffReminderTitle } from './db.js'
 
 // ---------- справочники контракта (раздел 2) ----------
 
@@ -26,7 +27,7 @@ import { DEFAULTS, REMINDER_PLANS, loadSettings } from './settings.js'
 export { PLANS, PACKAGE_PLANS, PERIOD_PLANS, STAGES, LIMITS, EXTRAS }
 const STAGE_TITLE = Object.fromEntries([...STAGES.repair, ...STAGES.house])
 const stageTitle = (code) => STAGE_TITLE[code] || code
-// За сколько дней до конца срока CRM ставит задачу «продлить / связаться» — УМОЛЧАНИЯ;
+// За сколько дней до конца срока CRM ставит задачу «напомнить клиенту дату окончания тарифа» — УМОЛЧАНИЯ;
 // рабочие значения берутся из настроек (server/settings.js, ADR-020).
 export const REMINDER_DAYS = Object.fromEntries(REMINDER_PLANS.map((p) => [p, DEFAULTS[`reminder_days.${p}`]]))
 
@@ -876,9 +877,11 @@ export function registerEntitlementRoutes(app, deps) {
 // ---------- напоминания (раздел 4) ----------
 
 /**
- * Задача владельцу «Продлить / связаться с клиентом» за REMINDER_DAYS до конца срока —
- * один раз на срок (reminded_for = expires_on, при продлении сбрасывается). Уведомление
- * в мессенджеры — обезличенное (ADR-018): тариф, дата и ссылка на карточку, без имени.
+ * Задача владельцу «Напомнить клиенту дату окончания тарифа» за REMINDER_DAYS до конца срока — один раз на срок
+ * (reminded_for = expires_on; продление открывает новый срок, и напоминание о новой дате снова одно). Без «продлить» (ADR-038,
+ * решение владельца 16.12): предложение продлить — продвижение услуг прямым контактом, на него нужно отдельное согласие
+ * (ч. 1 ст. 15 152-ФЗ). Отметка «просил не связываться» напоминание не отменяет: речь об оплаченном договоре, а не об
+ * уточнении после отказа. Уведомление в мессенджеры — обезличенное (ADR-018): тариф, дата, ссылка на «Задачи», без имени.
  */
 export async function runEntitlementReminders(db, { withMutation, enqueue, now, today, baseUrl = '' }) {
   const rows = await db.prepare("SELECT * FROM entitlements WHERE status = 'active' AND expires_on IS NOT NULL").all()
@@ -896,14 +899,14 @@ export async function runEntitlementReminders(db, { withMutation, enqueue, now, 
       if (!fresh || fresh.status !== 'active' || fresh.reminded_for === fresh.expires_on) return
       const ts = now()
       await tx.prepare('INSERT INTO tasks (title, contact_id, due_date, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-        .run(`Продлить тариф «${title}» (до ${ru(ent.expiresOn)}) — связаться с клиентом`, ent.contactId, today, ts, ts)
+        .run(tariffReminderTitle(title, ru(ent.expiresOn)), ent.contactId, today, ts, ts)
       await tx.prepare('UPDATE entitlements SET reminded_for = expires_on WHERE id = ?').run(ent.id)
       const base = String(baseUrl || '').trim().replace(/\/+$/, '')
       await enqueue(tx, 'text', {
         text: [
           '⏰ <b>Истекает тариф клиента</b>',
           `Тариф: ${title}, до ${ru(ent.expiresOn)}`,
-          // Без номера карточки (ADR-034): задача о продлении — в «Задачах», с именем клиента.
+          // Без номера карточки (ADR-034): задача-напоминание — в «Задачах», с именем клиента.
           base ? `Открыть: ${base}/crm/tasks` : 'Детали — в CRM, раздел «Задачи»',
         ].join('\n'),
       })

@@ -3,7 +3,7 @@ import { newDb } from 'pg-mem'
 import { afterEach, describe, expect, it } from 'vitest'
 import { buildApp } from './app.js'
 import { hashPassword, resetThrottle } from './auth.js'
-import { now } from './db.js'
+import { now, scrubNvizorFreeAudit } from './db.js'
 
 const TOKEN = 'test-nvizor-token-0123456789abcdef0123456789'
 const auth = { authorization: `Bearer ${TOKEN}` }
@@ -217,7 +217,11 @@ describe('NVizor: экран «NVizor Free» в CRM', () => {
     expect((await search({ clientPhone: '+7 921 000-00-01' })).json().records).toEqual([])
     const log = await app.db.prepare("SELECT * FROM audit_log WHERE entity = 'nvizor_free_reports'").all()
     expect(log).toHaveLength(1)
-    expect(log[0].detail).toMatch(/^record rec-1; акт № \d+$/)
+    // Только номер акта (ADR-038): ни номера записи CRM, ни номера записи приложения; оба — только в выгрузке акта.
+    expect(log[0].detail).toMatch(/^удаление записи NVizor Free; акт № \d+$/)
+    expect(log[0].entity_id).toBeNull()
+    const actLog = JSON.parse((await app.db.prepare('SELECT log FROM destruction_acts').get()).log)
+    expect(actLog.map((e) => e.detail ?? e.text ?? JSON.stringify(e)).join(' ')).toContain('record rec-1')
     expect((await app.inject({ method: 'DELETE', url: `/api/crm/nvizor-free/${id}`, headers: { cookie } })).statusCode).toBe(404)
     expect((await app.inject({ method: 'DELETE', url: '/api/crm/nvizor-free/abc', headers: { cookie } })).statusCode).toBe(400)
   })
@@ -282,6 +286,90 @@ describe('NVizor: экран «NVizor Free» в CRM', () => {
       await restore({ ...row, created_at: '2026-12-15T00:00:00.000Z' })
       expect((await app.replayErasures()).free).toBe(0)
       expect(await records()).toEqual(['rec-1'])
+    })
+  })
+  it('при старте старые записи журнала об удалении NVizor Free теряют номера записей (ADR-038)', async () => {
+    await makeApp()
+    const ins = (entityId, detail) => app.db.prepare("INSERT INTO audit_log (user_email, action, entity, entity_id, detail, created_at) VALUES (?, 'delete', 'nvizor_free_reports', ?, ?, ?)").run('admin', entityId, detail, now())
+    await ins(5, 'record rec-1; акт № 3')
+    await ins(6, 'record rec-2')
+    await ins(null, 'удаление записи NVizor Free; акт № 4')
+    expect(await scrubNvizorFreeAudit(app.db)).toBe(2)
+    expect(await scrubNvizorFreeAudit(app.db)).toBe(0)
+    const rows = await app.db.prepare("SELECT entity_id, detail FROM audit_log WHERE entity = 'nvizor_free_reports' ORDER BY id").all()
+    expect(rows).toEqual([
+      { entity_id: null, detail: 'удаление записи NVizor Free; акт № 3' },
+      { entity_id: null, detail: 'удаление записи NVizor Free' },
+      { entity_id: null, detail: 'удаление записи NVizor Free; акт № 4' },
+    ])
+  })
+
+  // Запрос ПДн человека, у которого в CRM только записи NVizor Free, без карточки (ADR-038, задание сайта 2026-12-16).
+  describe('NVizor Free: запрос ПДн без карточки', () => {
+    const crm = (cookie, method, url, payload) => app.inject({ method, url, payload, headers: { cookie } })
+    const newRequest = async (cookie, over = {}) => (await crm(cookie, 'POST', '/api/crm/pd-requests', { kind: 'delete', requester: 'ТЕСТ звонок', project: 'nevarium-vizor', ...over })).json().id
+    const records = async () => (await app.db.prepare('SELECT record_id FROM nvizor_free_reports ORDER BY id').all()).map((r) => r.record_id)
+
+    it('привязка по телефону, подтверждение звонком, удаление всех записей одним актом запроса; журнал — только число и акт', async () => {
+      await makeApp()
+      const cookie = await loginAs('admin', 'a@a.ru')
+      await push()
+      await push({ recordId: 'rec-2', usedAt: '2026-10-01T10:00:00.000Z' })
+      await push({ recordId: 'other', clientPhone: '+7 999 555-00-00' })
+      const id = await newRequest(cookie)
+      // Ручной запрос рождается подтверждённым; привязка телефона сбрасывает подтверждение — оно было не про эти записи.
+      const link = await crm(cookie, 'PATCH', `/api/crm/pd-requests/${id}`, { free_phone: '8 (921) 000-00-01' })
+      expect(link.statusCode, link.body).toBe(200)
+      const row = await app.db.prepare('SELECT status, free_phone, verified_at FROM pd_requests WHERE id = ?').get(id)
+      expect(row).toEqual({ status: 'pending_unverified', free_phone: '9210000001', verified_at: null })
+      const listed = (await crm(cookie, 'GET', '/api/crm/pd-requests')).json().items.find((r) => r.id === id)
+      expect(listed.free_count).toBe(2)
+      // Без подтверждения — не удалить; подтверждают звонком или сообщением, не почтой (адреса у CRM нет).
+      expect((await crm(cookie, 'PATCH', `/api/crm/pd-requests/${id}`, { status: 'done', erase: true })).json().error).toBe('not_verified')
+      expect((await crm(cookie, 'PATCH', `/api/crm/pd-requests/${id}`, { status: 'new', verify_method: 'email' })).json().error).toBe('verify_method_required')
+      expect((await crm(cookie, 'PATCH', `/api/crm/pd-requests/${id}`, { status: 'new', verify_method: 'call' })).statusCode).toBe(200)
+      const done = await crm(cookie, 'PATCH', `/api/crm/pd-requests/${id}`, { status: 'done', erase: true })
+      expect(done.statusCode, done.body).toBe(200)
+      expect(done.json()).toMatchObject({ ok: true, erased: true, actId: expect.any(Number) })
+      expect(await records()).toEqual(['other'])
+
+      const acts = await app.db.prepare('SELECT * FROM destruction_acts').all()
+      expect(acts).toHaveLength(1)
+      expect(acts[0]).toMatchObject({ reason: 'request_delete', pd_request_id: id })
+      expect(JSON.parse(acts[0].cards).map((c) => c.kind)).toEqual(['free', 'free'])
+      expect(JSON.stringify(acts[0])).not.toMatch(/Петров|59\.93/)
+      const req = await app.db.prepare('SELECT status, outcome, erased_at, free_phone, note, requester FROM pd_requests WHERE id = ?').get(id)
+      expect(req).toMatchObject({ status: 'done', outcome: 'erased', free_phone: '', note: '', requester: 'ТЕСТ звонок' })
+      expect(req.erased_at).toBeTruthy()
+      const log = await app.db.prepare("SELECT entity_id, detail FROM audit_log WHERE entity = 'nvizor_free_reports'").all()
+      expect(log).toEqual([{ entity_id: null, detail: `удаление записей NVizor Free по запросу ПДн; записей: 2; акт № ${acts[0].id}` }])
+      expect(acts[0].log).toContain('record rec-2')
+    })
+
+    it('отказы: чужой проект, нет записей, есть карточка, кривой телефон, карточка и записи вместе; «узнать» — не удалить', async () => {
+      await makeApp()
+      const cookie = await loginAs('admin', 'a@a.ru')
+      await push()
+      const err = async (id, body) => (await crm(cookie, 'PATCH', `/api/crm/pd-requests/${id}`, body)).json().error
+      const lab = await newRequest(cookie, { project: 'nevarium1' })
+      expect(await err(lab, { free_phone: '+7 921 000-00-01' })).toBe('free_wrong_project')
+      const id = await newRequest(cookie)
+      expect(await err(id, { free_phone: '+7 921 999-99-99' })).toBe('no_free_records')
+      expect(await err(id, { free_phone: '123' })).toBe('bad_phone')
+      const card = (await crm(cookie, 'POST', '/api/crm/contacts', { name: 'ТЕСТ Клиент', phone: '+7 921 000-00-01', project_id: 'nevarium-vizor' })).json().item
+      expect(await err(id, { free_phone: '+7 921 000-00-01' })).toBe('free_has_card')
+      await crm(cookie, 'DELETE', `/api/crm/contacts/${card.id}`)
+      // Удаление карточки уносит и записи NVizor с её телефоном — заводим запись заново.
+      await push({ recordId: 'rec-3' })
+      const other = (await crm(cookie, 'POST', '/api/crm/contacts', { name: 'ТЕСТ Другой', project_id: 'nevarium-vizor' })).json().item
+      expect(await err(id, { free_phone: '+7 921 000-00-01', contact_id: other.id })).toBe('contact_and_free')
+      const ask = await newRequest(cookie, { kind: 'access' })
+      expect((await crm(cookie, 'PATCH', `/api/crm/pd-requests/${ask}`, { free_phone: '+7 921 000-00-01' })).statusCode).toBe(200)
+      await crm(cookie, 'PATCH', `/api/crm/pd-requests/${ask}`, { status: 'new', verify_method: 'message' })
+      expect(await err(ask, { status: 'done', erase: true })).toBe('kind_not_erasable')
+      // Закрыли без удаления — телефон из запроса стирается.
+      expect((await crm(cookie, 'PATCH', `/api/crm/pd-requests/${ask}`, { status: 'done', outcome: 'provided' })).statusCode).toBe(200)
+      expect((await app.db.prepare('SELECT free_phone FROM pd_requests WHERE id = ?').get(ask)).free_phone).toBe('')
     })
   })
 })

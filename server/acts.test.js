@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { buildApp } from './app.js'
 import { hashPassword, resetThrottle } from './auth.js'
 import { now } from './db.js'
+import { ACT_REASONS } from './acts.js'
 
 function fakeS3() {
   const store = new Map()
@@ -118,6 +119,72 @@ describe('акт при удалении сотрудником', () => {
   })
 })
 
+// Удаление сделки сотрудником — тоже уничтожение ПДн (ADR-038, решение владельца 2026-12-16): текст заявки, тариф, контакт для
+// счёта, сумма, источник и фото уходят со сделкой. Карточка, её взаимодействия и согласия остаются.
+describe('основания в акте — тексты юриста сайта (ADR-038)', () => {
+  it('перепривязка, конец доступа, удаление сделки', () => {
+    expect(ACT_REASONS.binding_relink).toMatch(/^прекращение действия согласия на прежнюю привязку \(согласие действовало, пока аккаунт привязан\): клиент привязал в личном кабинете другой аккаунт того же сервиса/)
+    expect(ACT_REASONS.binding_expired).toMatch(/^достижение цели обработки \(утрата необходимости в ней\): /)
+    expect(ACT_REASONS.deal_staff).toMatch(/сделка удалена сотрудником/)
+  })
+})
+
+describe('акт при удалении сделки', () => {
+  const newDeal = async (contactId, over = {}) => (await crm('POST', '/api/crm/deals', { contact_id: contactId, title: 'ТЕСТ сделка', ...over })).json().item
+
+  it('сделка: суточный акт «не нужны для целей», номер сделки и карточки; карточка и согласие остаются; журнал — с актом', async () => {
+    const c = await newContact('ТЕСТ Клиент')
+    const d = await newDeal(c.id, { amount: 5000, note: 'ТЕСТ текст заявки' })
+    await app.db.prepare("INSERT INTO consents (contact_id, deal_id, project_id, version, text, accepted_at, created_at) VALUES (?, ?, 1, 'v', 'ТЕСТ', ?, ?)").run(c.id, d.id, now(), now())
+    const d2 = await newDeal(c.id)
+    expect((await crm('DELETE', `/api/crm/deals/${d.id}`)).statusCode).toBe(200)
+    expect((await crm('DELETE', `/api/crm/deals/${d2.id}`)).statusCode).toBe(200)
+
+    const acts = await all('SELECT * FROM destruction_acts')
+    expect(acts).toHaveLength(1)
+    expect(acts[0]).toMatchObject({ reason: 'deal_staff', pd_request_id: null })
+    expect(JSON.parse(acts[0].cards)).toEqual([
+      expect.objectContaining({ kind: 'deal', id: d.id, contact_id: c.id }),
+      expect.objectContaining({ kind: 'deal', id: d2.id, contact_id: c.id }),
+    ])
+    expect(JSON.parse(acts[0].systems)).toHaveLength(1)
+    expect(JSON.stringify(acts[0])).not.toMatch(/ТЕСТ Клиент|ТЕСТ текст|5000/)
+    expect(await count('SELECT COUNT(*) c FROM contacts')).toBe(1)
+    expect(await one('SELECT contact_id, deal_id FROM consents')).toEqual({ contact_id: c.id, deal_id: null })
+    expect((await all("SELECT detail, contact_id FROM audit_log WHERE entity = 'deals' AND action = 'delete' ORDER BY id")).map((r) => r.detail))
+      .toEqual([`удаление сделки сотрудником; акт № ${acts[0].id}`, `удаление сделки сотрудником; акт № ${acts[0].id}`])
+    const view = (await crm('GET', `/api/crm/acts/${acts[0].id}`)).json().item
+    expect(view.items[0].label).toMatch(new RegExp(`^сделка № ${d.id} от \\d\\d\\.\\d\\d\\.\\d{4} \\(карточка № ${c.id}\\)$`))
+    expect(view.reasonText).toMatch(/сделка удалена сотрудником/)
+  })
+
+  it('демо-сделка — без акта; у удалённой карточки акт свой (staff), сделки в него не попадают', async () => {
+    const c = await newContact('ТЕСТ Демо')
+    const d = await newDeal(c.id)
+    await app.db.prepare('UPDATE deals SET demo = 1 WHERE id = ?').run(d.id)
+    expect((await crm('DELETE', `/api/crm/deals/${d.id}`)).statusCode).toBe(200)
+    expect(await count('SELECT COUNT(*) c FROM destruction_acts')).toBe(0)
+    expect((await one("SELECT detail FROM audit_log WHERE entity = 'deals' AND action = 'delete'")).detail).toBe('')
+  })
+
+  it('восстановление базы вернуло удалённую сделку — удаляется снова по акту; новая сделка с тем же номером — нет', async () => {
+    const c = await newContact('ТЕСТ Клиент')
+    const d = await newDeal(c.id)
+    const row = await one('SELECT * FROM deals WHERE id = ?', d.id)
+    await crm('DELETE', `/api/crm/deals/${d.id}`)
+    const back = (created_at) => app.db.prepare('INSERT INTO deals (id, contact_id, title, stage, project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(row.id, row.contact_id, row.title, row.stage, row.project_id, created_at, row.updated_at)
+    await back(row.created_at)
+    expect((await app.replayErasures()).deals).toBe(1)
+    expect(await count('SELECT COUNT(*) c FROM deals')).toBe(0)
+    expect(await count("SELECT COUNT(*) c FROM destruction_acts WHERE reason = 'restore'")).toBe(1)
+    // Та же строка, но другое время создания — это другая сделка, не трогаем.
+    await back('2030-01-01T00:00:00.000Z')
+    expect((await app.replayErasures()).deals).toBe(0)
+    expect(await count('SELECT COUNT(*) c FROM deals')).toBe(1)
+  })
+})
+
 describe('копия акта в хранилище и восстановление базы', () => {
   it('копия уходит в S3; база из старого бэкапа — акт возвращается из копии, вернувшаяся карточка удаляется снова', async () => {
     const c = await newContact('ТЕСТ Клиент')
@@ -141,7 +208,7 @@ describe('копия акта в хранилище и восстановлен�
 
     const out = await app.actsStartup()
     expect(out.restored).toBe(1)
-    expect(out.replayed).toEqual({ contacts: 1, requests: 0, bindings: 0, free: 0, failed: 0 })
+    expect(out.replayed).toEqual({ contacts: 1, requests: 0, bindings: 0, free: 0, deals: 0, failed: 0 })
     expect(await count('SELECT COUNT(*) c FROM contacts')).toBe(0)
     const acts = await all('SELECT id, uid, reason FROM destruction_acts ORDER BY id')
     expect(acts.map((a) => [a.id, a.reason])).toEqual([[act.id, 'staff'], [act.id + 1, 'restore']])
@@ -150,7 +217,7 @@ describe('копия акта в хранилище и восстановлен�
 
     // Повторный старт ничего не плодит.
     const again = await app.actsStartup()
-    expect(again).toEqual({ restored: 0, backfilled: 0, replayed: { contacts: 0, requests: 0, bindings: 0, free: 0, failed: 0 } })
+    expect(again).toEqual({ restored: 0, backfilled: 0, replayed: { contacts: 0, requests: 0, bindings: 0, free: 0, deals: 0, failed: 0 } })
     expect(await signTasks()).toHaveLength(2)
   })
 

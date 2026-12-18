@@ -38,17 +38,22 @@ export const ACT_REASONS = {
     + 'на удаление (автоматического обезличивания по сроку в CRM не было)',
   restore: 'повторное уничтожение после восстановления базы данных из резервной копии или выгрузки',
   binding_unlink: 'отзыв субъектом персональных данных согласия на привязку входа через Яндекс ID / VK ID (отвязка в личном кабинете)',
-  binding_relink: 'отзыв субъектом персональных данных согласия на прежнюю привязку: клиент привязал в личном кабинете другой аккаунт '
-    + 'того же сервиса (Яндекс ID / VK ID), прежний идентификатор аккаунта не нужен',
+  // Тексты binding_relink и binding_expired — дословно юриста сайта (задание 2026-12-16, ADR-038). Подписанные акты хранят
+  // снимок прежнего текста (signAct) и не меняются.
+  binding_relink: 'прекращение действия согласия на прежнюю привязку (согласие действовало, пока аккаунт привязан): клиент привязал '
+    + 'в личном кабинете другой аккаунт того же сервиса (Яндекс ID / VK ID), прежний идентификатор аккаунта не нужен для целей обработки',
   binding_revoke: 'прекращение доступа клиента в личный кабинет (сотрудник отозвал все ссылки — по обращению клиента или по решению '
     + 'оператора): привязка входа через Яндекс ID / VK ID больше не нужна для целей обработки',
-  binding_expired: 'достижение цели обработки: у клиента не осталось ни действующего тарифа, ни действующей ссылки в личный кабинет — '
+  binding_expired: 'достижение цели обработки (утрата необходимости в ней): у клиента не осталось ни действующего тарифа, ни действующей ссылки в личный кабинет — '
     + 'привязка входа через Яндекс ID / VK ID удалена автоматически',
   binding_merge: 'объединение повторяющихся карточек одного клиента: лишняя привязка входа того же сервиса (Яндекс ID / VK ID) не нужна '
     + 'для целей обработки',
   free_staff: 'персональные данные не нужны для целей обработки (запись о бесплатной проверке NVizor Free удалена сотрудником: ошибочная '
     + 'или тестовая запись)',
   free_retention: 'истечение срока хранения записи о бесплатной проверке NVizor Free: 3 года после выдачи отчёта',
+  // Удаление сделки сотрудником (решение владельца 2026-12-16, ADR-038): вместе со сделкой уходят текст первой заявки, тариф,
+  // контакт для счёта, сумма, источник и фото заявки (с координатами) — тоже уничтожение ПДн, суточный акт.
+  deal_staff: 'персональные данные не нужны для целей обработки (сделка удалена сотрудником: ошибочная, тестовая или повторная заявка)',
 }
 
 /** Срок хранения записи NVizor Free без карточки клиента — лет после выдачи отчёта (задание сайта 2026-12-15). */
@@ -238,7 +243,7 @@ export const actLogEntry = (req, action, detail, at) => ({ at, by: req?.user?.em
  * подряд не теряют строки друг друга) или завести новый. Возвращает номер акта. Запись журнала добавляет appendActLog —
  * после audit(), где уже есть номер акта.
  */
-export async function recordDestruction(tx, { reason, actDate, item, categories, systems = [SYSTEM_CRM], pdRequest = null, performer = { system: true }, destroyedBy = '', ts }) {
+export async function recordDestruction(tx, { reason, actDate, item, categories, systems = [SYSTEM_CRM], pdRequest = null, intoAct = null, performer = { system: true }, destroyedBy = '', ts }) {
   if (!ACT_REASONS[reason]) throw new Error(`unknown act reason: ${reason}`)
   const perf = { ...performer }
   if (perf.uid != null) {
@@ -246,13 +251,15 @@ export async function recordDestruction(tx, { reason, actDate, item, categories,
     if (u?.full_name) perf.full_name = u.full_name
     if (u?.position) perf.position = u.position
   }
-  if (pdRequest) {
+  // intoAct — дописать в акт, заведённый в этой же транзакции (запрос по записям NVizor Free: все записи телефона — один акт).
+  const into = intoAct ? await tx.prepare('SELECT * FROM destruction_acts WHERE id = ? AND signed_at IS NULL FOR UPDATE').get(intoAct) : null
+  if (pdRequest && !into) {
     return insertAct(tx, {
       act_date: actDate, reason, pd_request_id: pdRequest.id, pd_request_created_at: pdRequest.created_at,
       subject: pdRequest.requester || '', cards: [item], categories, systems, destroyed_by: destroyedBy, performers: [perf],
     }, ts)
   }
-  const open = (await tx.prepare(`SELECT * FROM destruction_acts WHERE act_date = ? AND reason = ? AND pd_request_id IS NULL
+  const open = into || (await tx.prepare(`SELECT * FROM destruction_acts WHERE act_date = ? AND reason = ? AND pd_request_id IS NULL
     AND signed_at IS NULL AND source_key IS NULL ORDER BY id FOR UPDATE`).all(actDate, reason)).pop()
   if (!open) {
     return insertAct(tx, { act_date: actDate, reason, cards: [item], categories, systems, destroyed_by: destroyedBy, performers: [perf] }, ts)
@@ -307,13 +314,18 @@ export async function destroyBindings(tx, { contactId, provider = null, ids = nu
  * Удаление записи NVizor Free с актом (сотрудником или по сроку). row — строка nvizor_free_reports целиком, прочитанная под
  * блокировкой. В акте — номер записи CRM и дата выдачи отчёта, без имени и телефона. Возвращает номер акта.
  */
-export async function destroyFreeRecord(tx, { row, reason, req = null, ts, actDate }) {
+export async function destroyFreeRecord(tx, { row, reason, req = null, ts, actDate, pdRequest = null, intoAct = null }) {
   await tx.prepare('DELETE FROM nvizor_free_reports WHERE id = ?').run(row.id)
   const categories = freeRecordCategories(row)
   return recordDestruction(tx, {
-    reason, actDate, ts, performer: performerOf(req), categories,
+    reason, actDate, ts, performer: performerOf(req), categories, pdRequest, intoAct,
     item: { kind: 'free', id: Number(row.id), created_at: row.created_at, used_at: freeRecordDate(row), erased_at: ts, categories },
   })
+}
+
+/** Категории сделки (ADR-038): сведения о заявке и сделке, фото заявки — если были. */
+export function dealCategories({ photos = 0 } = {}) {
+  return [ACT_CATEGORIES.deals, ...(photos ? [ACT_CATEGORIES.lead_photos] : [])]
 }
 
 /** Выгрузка из журнала (п. 5): запись журнала об удалении — в акт. */
@@ -404,6 +416,7 @@ export function actItems(cards) {
     let label
     if (c?.kind === 'binding') label = `привязка ${PROVIDER_TITLES[c.provider] || c.provider} к карточке № ${c.contact_id}${c.contact_created_at ? ` от ${ruDate(c.contact_created_at)}` : ''}`
     else if (c?.kind === 'free') label = `запись NVizor Free № ${c.id}, отчёт выдан ${ruDate(c.used_at)}`
+    else if (c?.kind === 'deal') label = `сделка № ${c.id}${c.created_at ? ` от ${ruDate(c.created_at)}` : ''}${c.contact_id ? ` (карточка № ${c.contact_id})` : ''}`
     else label = `карточка № ${c?.id}${c?.created_at ? ` от ${ruDate(c.created_at)}` : ''}`
     return { label, erasedAt: c?.erased_at ? ruDateTime(c.erased_at) : '', categories: Array.isArray(c?.categories) ? c.categories : [] }
   })

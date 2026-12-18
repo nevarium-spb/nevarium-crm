@@ -218,6 +218,10 @@ ALTER TABLE pd_requests ADD COLUMN IF NOT EXISTS erased_at TEXT;
 -- Итог закрытого запроса — код из списка (PD_OUTCOMES в app.js), а не свободный текст (ADR-036): при закрытии note
 -- стирается, в запросе остаются вид, итог, контакт заявителя и отметка о подтверждении личности.
 ALTER TABLE pd_requests ADD COLUMN IF NOT EXISTS outcome TEXT NOT NULL DEFAULT '';
+-- Запрос человека, у которого в CRM нет карточки, а есть только записи NVizor Free (ADR-038, задание сайта 2026-12-16):
+-- ключ телефона этих записей (nvizorPhoneKey, 10 цифр). Привязывает сотрудник; исполнение удаляет все записи с этим ключом
+-- с актом запроса. При закрытии запроса стирается (как note): что именно удалено — в акте. Взаимоисключается с contact_id.
+ALTER TABLE pd_requests ADD COLUMN IF NOT EXISTS free_phone TEXT NOT NULL DEFAULT '';
 
 -- Тарифы клиентов (ADR-019; контракт — nevarium_vizor/docs/SUBSCRIPTIONS.md, раздел 3).
 -- Даты — 'YYYY-MM-DD' по МСК; objects/stages/credited_from — JSON-массивы строкой.
@@ -441,6 +445,11 @@ CREATE TABLE IF NOT EXISTS client_emails (
 CREATE INDEX IF NOT EXISTS idx_client_emails_pending ON client_emails(sent_at);
 -- «Не писать клиенту на почту» — ставит сотрудник (ответ клиента на письмо). Письма по такому контакту не уходят никогда.
 ALTER TABLE contacts ADD COLUMN IF NOT EXISTS email_opt_out INTEGER NOT NULL DEFAULT 0;
+-- «Просил не связываться» (ADR-038, задание сайта 2026-12-16): отзыв согласия в части уточнений после отказа (ч. 2 ст. 9,
+-- ч. 5 ст. 21 152-ФЗ). Пока стоит — серия «вернуть клиента» не запускается ни по одной сделке клиента. Ставят отметка в диалоге
+-- «Проиграно», кнопка «Не актуально / просил не связываться» в задаче серии и сотрудник в карточке; снимает новая заявка клиента
+-- (POST /api/leads) или сотрудник. Напоминание о дате окончания оплаченного тарифа отметка не блокирует (решение владельца).
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS no_contact INTEGER NOT NULL DEFAULT 0;
 
 -- Настройки CRM (ADR-020): ключ → JSON-значение, умолчания — в server/settings.js. В дампе.
 CREATE TABLE IF NOT EXISTS settings (

@@ -239,6 +239,8 @@
 .task-line.done .task-title { text-decoration: line-through; color: var(--text-3); }
 /* Кнопка остановки серии «вернуть клиента» (задание сайта 2026-12-15): мелкая, но с зоной нажатия под палец. */
 .btn.task-decline { min-height: 36px; padding: 4px 10px; font-size: 12px; flex-shrink: 0; margin-top: 4px; }
+/* Подсказка, чем уточнять (ADR-038): отдельной строкой под заголовком задачи серии. */
+.task-hint { display: block; font-size: 12px; color: var(--text-3); margin-top: 2px; line-height: 1.4; }
 @media (max-width: 639px) {
   .task-line:has(.task-decline) { flex-wrap: wrap; }
   .task-line .task-decline { order: 5; flex-basis: 100%; }
@@ -715,6 +717,7 @@
 
 /* ---------- диалог отказа (воронка возврата) ---------- */
 .lost-lead { font-size: 13px; color: var(--text-3); line-height: 1.5; margin-bottom: 2px; }
+.lost-lead .lost-hint { display: block; margin-top: 6px; }
 .lost-reasons { display: flex; flex-wrap: wrap; gap: 6px; }
 .lost-reasons button {
   background: rgba(255, 255, 255, 0.04);
@@ -811,4 +814,30 @@
   .act-log th, .act-log td { border-color: #000; }
   .act-log td:first-child { white-space: nowrap; }
   .act-fields { grid-template-columns: 200px 1fr; }
+}
+
+/* Запрос ПДн по записям NVizor Free без карточки (ADR-038): телефон и кнопка — одной строкой, на телефоне — в столбик. */
+.pd-free-link { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.pd-free-link .row-meta { flex-basis: 100%; }
+/* Поля вне .crm-form — тем же видом, что поля форм CRM (без этого браузер рисует белое поле со светлым текстом). */
+.pd-free-link input,
+.pd-pick {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  padding: 6px 10px;
+  color: var(--text-1);
+  font-size: 13px;
+  min-height: 36px;
+}
+.pd-free-link input:focus, .pd-pick:focus { border-color: rgba(47, 107, 255, 0.55); outline: none; }
+.pd-free-link input { max-width: 200px; }
+.pd-free-link .btn, .btn.pd-free-unlink { min-height: 36px; font-size: 12px; }
+.btn.pd-free-unlink { margin-top: 6px; }
+@media (max-width: 639px) {
+  .pd-free-link input { max-width: none; flex: 1 1 160px; }
+  /* Открытый запрос на телефоне: текст во всю ширину, срок и действия — под ним (а не узкой колонкой сбоку). */
+  .row-line.pd-row { flex-direction: column; align-items: stretch; }
+  .row-line.pd-row .pd-actions { justify-content: flex-start; }
+  .row-line.pd-row .pd-pick { max-width: none !important; flex: 1 1 100%; width: 100%; min-width: 0; box-sizing: border-box; }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { repo } from '../api.js'
+import { api, repo } from '../api.js'
+import { WINBACK_CHANNEL_HINT } from '../winback.js'
 import { EntityModal } from '../forms.jsx'
 import { STAGES, TERMINAL_STAGES as TERMINAL } from '../../shared/stages.js'
 import { ProjectBadge, ProjectFilter, useProjectFilter } from '../projects.jsx'
@@ -20,13 +21,29 @@ function LostDialog({ deal, onCancel, onConfirm }) {
   const [reason, setReason] = useState('')
   // Клиент сам сказал «не актуально» или «не звоните» — серия уточнений не нужна (задание сайта 2026-12-15).
   const [noContact, setNoContact] = useState(false)
+  // Можно ли уточнять вообще (ADR-038): клиент мог уже просить не связываться, а согласия с заявки может не быть.
+  // null — ещё не знаем; при ошибке считаем, что можно, — сервер всё равно проверит сам.
+  const [check, setCheck] = useState(null)
+  useEffect(() => {
+    let alive = true
+    api(`/crm/deals/${deal.id}/winback-check`).then((r) => alive && setCheck(r), () => alive && setCheck({ allowed: true }))
+    return () => { alive = false }
+  }, [deal.id])
+  const blocked = check && !check.allowed
   return (
     <Modal title="Отметить как проигранную" onClose={onCancel}>
       <div className="crm-form">
-        <p className="lost-lead">
-          Сделка «{deal.title}» уйдёт в «Проиграно». CRM поставит три напоминания уточнить у клиента,
-          актуальна ли задача, — через неделю, месяц и два. Это только уточнение, не предложение услуг.
-        </p>
+        {blocked ? (
+          <p className="lost-lead">
+            Сделка «{deal.title}» уйдёт в «Проиграно». Напоминаний уточнить у клиента не будет: {check.text}.
+          </p>
+        ) : (
+          <p className="lost-lead">
+            Сделка «{deal.title}» уйдёт в «Проиграно». CRM поставит три напоминания уточнить у клиента,
+            актуальна ли задача, — через неделю, месяц и два. Это только уточнение, не предложение услуг.
+            <span className="crm-cap lost-hint">{WINBACK_CHANNEL_HINT}</span>
+          </p>
+        )}
         <label>
           Причина отказа
           <input
@@ -45,11 +62,18 @@ function LostDialog({ deal, onCancel, onConfirm }) {
             </button>
           ))}
         </div>
-        <label className="tariff-check">
-          <input type="checkbox" checked={noContact} onChange={(e) => setNoContact(e.target.checked)} />
-          Клиент сказал, что задача не актуальна, или просил не связываться
-        </label>
-        {noContact && <div className="crm-cap">Напоминаний не будет: уточнять у клиента больше нечего.</div>}
+        {check?.reason !== 'no_contact' && (
+          <label className="tariff-check">
+            <input type="checkbox" checked={noContact} onChange={(e) => setNoContact(e.target.checked)} />
+            Клиент сказал, что задача не актуальна, или просил не связываться
+          </label>
+        )}
+        {noContact && (
+          <div className="crm-cap">
+            Напоминаний не будет ни по этой, ни по другим сделкам клиента: в карточке появится отметка «просил не связываться».
+            Её снимет новая заявка клиента или сотрудник по его просьбе.
+          </div>
+        )}
         <div className="crm-form-actions">
           <button type="button" className="btn" onClick={onCancel}>Отмена</button>
           <button type="button" className="btn primary" onClick={() => onConfirm(reason, noContact)}>Отметить проигранной</button>
@@ -110,7 +134,10 @@ export default function Deals() {
     try {
       const res = await repo.update('deals', deal.id, { stage, lostReason, ...(noContact ? { noContact: true } : {}), expectedUpdatedAt: deal.updated_at })
       if (res?.winback?.started) toast(`Запланировано ${res.winback.tasks} напоминания уточнить, актуальна ли задача`)
-      if (res?.winback?.skipped) toast('Сделка проиграна — напоминаний не будет')
+      if (res?.winback?.skipped) {
+        const why = { no_contact: 'клиент просил не связываться', no_consent: 'согласия на обработку нет — уточнять нельзя' }[res.winback.reason]
+        toast(`Сделка проиграна — напоминаний не будет${why ? `: ${why}` : ''}`)
+      }
       if (res?.winback?.cancelled) toast('Сделка в работе — напоминания о возврате сняты')
       load()
     } catch (err) {
@@ -124,7 +151,7 @@ export default function Deals() {
 
   const remove = async (deal) => {
     setMenuFor(null)
-    if (!window.confirm(`Удалить сделку «${deal.title}»? Действия по контакту сохранятся.`)) return
+    if (!window.confirm(`Удалить сделку «${deal.title}»? Текст заявки, тариф, контакт для счёта и фото удалятся безвозвратно, удаление попадёт в акт об уничтожении. Карточка клиента и действия по ней сохранятся.`)) return
     try {
       await repo.remove('deals', deal.id)
       toast('Сделка удалена')

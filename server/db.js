@@ -109,7 +109,65 @@ export async function openDb(dbConfig) {
   // Открытые задачи серии «вернуть клиента» со старыми текстами (задание сайта 2026-12-15) — на новые, идемпотентно.
   await renameWinbackTasks(db)
 
+  // ADR-038 (задание сайта 2026-12-16), все три — идемпотентно, на каждом старте:
+  // задача о тарифе — без «продлить»; серии без согласия или при «просил не связываться» — остановить; номера записей NVizor
+  // Free — из журнала.
+  await renameTariffReminderTasks(db)
+  await stopWinbackWithoutConsent(db)
+  await scrubNvizorFreeAudit(db)
+
   return db
+}
+
+// Задача-напоминание о тарифе до ADR-038 читалась как предложение продлить (продвижение услуг прямым контактом, ч. 1 ст. 15
+// 152-ФЗ — нужно отдельное согласие). Решение владельца 16.12: только напомнить клиенту дату окончания.
+const TARIFF_TASK_OLD = /^Продлить тариф «(.*)» \(до ([^)]*)\) — связаться с клиентом$/
+export const tariffReminderTitle = (title, until) => `Напомнить клиенту дату окончания тарифа «${title}» (до ${until})`
+
+/** Открытые задачи о тарифе со старым текстом → новый. Закрытые — история, не трогаем. */
+export async function renameTariffReminderTasks(db) {
+  const rows = await db.prepare("SELECT id, title FROM tasks WHERE done = 0 AND title LIKE 'Продлить тариф%'").all()
+  let changed = 0
+  for (const r of rows) {
+    const m = TARIFF_TASK_OLD.exec(r.title)
+    if (!m) continue
+    await db.prepare('UPDATE tasks SET title = ? WHERE id = ?').run(tariffReminderTitle(m[1], m[2]), r.id)
+    changed++
+  }
+  return changed
+}
+
+/**
+ * Серия «вернуть клиента» — только по карточкам с записанным согласием с заявки и без отметки «просил не связываться»
+ * (ADR-038; то же правило, что winbackBlock в app.js). Серии, запущенные до правила, останавливаются: открытые задачи
+ * удаляются, выполненные остаются историей. Возвращает число остановленных серий (в лог — только число).
+ */
+export async function stopWinbackWithoutConsent(db) {
+  const active = await db.prepare("SELECT id, contact_id FROM winback_sequences WHERE status = 'active'").all()
+  let stopped = 0
+  for (const s of active) {
+    const c = await db.prepare('SELECT no_contact FROM contacts WHERE id = ?').get(s.contact_id)
+    const consent = await db.prepare("SELECT 1 AS ok FROM consents WHERE contact_id = ? AND accepted_at IS NOT NULL AND provider = '' LIMIT 1").get(s.contact_id)
+    if (c && !Number(c.no_contact) && consent) continue
+    await db.prepare('DELETE FROM tasks WHERE winback_sequence_id = ? AND done = 0').run(s.id)
+    await db.prepare("UPDATE winback_sequences SET status = 'cancelled', finished_at = ? WHERE id = ?").run(now(), s.id)
+    stopped++
+  }
+  return stopped
+}
+
+/**
+ * До ADR-038 удаление записи NVizor Free сотрудником писало в журнал номер записи CRM (entity_id) и номер записи приложения
+ * («record …»). Журнал хранится без срока, а по этим номерам человека можно найти в копиях NVizor — стираем, оставляя «акт № N».
+ */
+export async function scrubNvizorFreeAudit(db) {
+  const rows = await db.prepare("SELECT id, detail FROM audit_log WHERE entity = 'nvizor_free_reports' AND (entity_id IS NOT NULL OR detail LIKE '%record%')").all()
+  for (const r of rows) {
+    const rest = String(r.detail || '').replace(/record\s+[^;]*;?\s*/g, '').trim()
+    const detail = rest.startsWith('удаление') || rest.startsWith('повторное') ? rest : `удаление записи NVizor Free${rest ? `; ${rest}` : ''}`
+    await db.prepare('UPDATE audit_log SET entity_id = NULL, detail = ? WHERE id = ?').run(detail, r.id)
+  }
+  return rows.length
 }
 
 /** Шаг серии с прежним текстом → тот же шаг с новым. Только незакрытые задачи серии: закрытые — история работы. */
@@ -279,7 +337,8 @@ const DEMO_FILTERED = new Set()
 // v15 (2026-12-13): таблица deal_totals (сводка сделок удалённых клиентов) и колонка pd_requests.erased_at (ADR-035).
 // v16 (2026-12-14): interactions.winback, pd_requests.outcome; у deal_totals больше нет amount (ADR-036). Импорт v15 сумму
 // сводки отбрасывает. Акты об уничтожении (destruction_acts) в дамп НЕ входят — импорт их не трогает (повтор удалений).
-export const DUMP_VERSION = 16
+// v17 (2026-12-18): contacts.no_contact («просил не связываться»), pd_requests.free_phone (запрос по записям NVizor Free, ADR-038).
+export const DUMP_VERSION = 17
 
 /**
  * Дамп — ОДИН согласованный снимок базы, не серия независимых чтений

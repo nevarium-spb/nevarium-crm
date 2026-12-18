@@ -502,7 +502,8 @@ describe('удаление: строка и объект не расходятс
     await crm('DELETE', `/api/crm/deals/${deal.id}`)
     s3.failDel = true
     await app.photoSweep()
-    expect(s3.store.size).toBe(1)
+    // Удаление сделки — с актом (ADR-038), его копия тоже ложится в хранилище (acts/…): считаем только фото.
+    expect([...s3.store.keys()].filter((k) => !k.startsWith('acts/'))).toHaveLength(1)
     expect(await one('SELECT attempts, last_error FROM photo_deletions')).toMatchObject({ attempts: 1, last_error: 'ECONNECTION' })
     s3.failDel = false
     await app.photoSweep()
